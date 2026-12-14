@@ -1,0 +1,16 @@
+/cloudmove
+/cloudmove.exe
+/bin/
+/dist/
+/data/
+/.cloudmove/
+*.key
+*.enc
+*.db*
+*.lock
+/cache/
+
+.env
+.env.*
+*.log
+__pycache__/

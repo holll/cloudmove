@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>登录 · CloudMove</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+  <symbol id="brand" viewBox="0 0 42 40">
+    <path fill="#2057df" d="M1 5h13l13 15-13 15H1l13-15Z"/>
+    <path fill="#52b5ff" d="M17 5h12l13 15-13 15H17l13-15Z"/>
+    <path fill="#2172ef" d="m17 35 13-15h12L29 35Z"/>
+  </symbol>
+  <symbol id="cloud" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-1-10 7 7 0 0 1 13.5 1A4.5 4.5 0 0 1 18 19Z"/></symbol>
+  <symbol id="disk" viewBox="0 0 24 24"><path d="M2 14 6 5h12l4 9M6 17h.1M10 17h.1"/><rect x="2" y="14" width="20" height="6" rx="2"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m6-13 5 5-5 5m4-5H9"/></symbol>
+  <symbol id="reload-icon" viewBox="0 0 24 24"><path d="M3 4v6h6M4 9a8.5 8.5 0 1 1 0 7"/></symbol>
+  <symbol id="eye" viewBox="0 0 24 24"><path d="M1 12Q12-4 23 12 12 28 1 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7V4h8l2 3h10v13H2Zm0 3h20"/></symbol>
+  <symbol id="file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5Zm9 0v6h5M9 12h6m-6 4h5"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+  <symbol id="safe" viewBox="0 0 24 24"><path d="m12 2 9 4v5q0 7-9 11-9-4-9-11V6Zm-4 9 3 3 5-5"/></symbol>
+</svg>
+<header hidden id="top"><div class="wrap row">
+  <a href="#work-title" class="skip">跳到工作台</a>
+  <strong class="wordmark" lang="en"><svg aria-hidden="true"><use href="#brand"/></svg>CloudMove</strong>
+  <span class="divider"></span><span class="header-label">个人迁移台</span>
+  <button type="button" id="logout" class="plain push"><svg aria-hidden="true"><use href="#exit"/></svg>退出登录</button>
+</div></header>
+<main>
+  <noscript>管理台需要使用 JavaScript，请启用后刷新。</noscript>
+  <section id="gate" hidden>
+    <div class="welcome">
+      <div class="identity">
+        <strong class="wordmark" lang="en"><svg aria-hidden="true"><use href="#brand"/></svg>CloudMove</strong>
+        <p>个人网盘迁移工具</p>
+      </div>
+      <svg class="map" aria-hidden="true" viewBox="0 0 460 298" fill="none">
+        <g transform="translate(230 152) scale(1 .55) rotate(-26)" stroke="#a8c7f4">
+          <circle r="212"/><circle r="175" stroke-dasharray="3 9"/><circle r="136"/><circle r="99" stroke-dasharray="4 8"/>
+          <path d="M-240 0h480M0-240v480" stroke-dasharray="3 6"/>
+        </g>
+        <g stroke-linejoin="round" stroke-linecap="round" stroke-width="2">
+          <path d="M88 114v26q0 16 15 23l93 46m67-41 94-50q15-9 15-25V67" stroke="#2a6bf5" stroke-dasharray="5 6"/>
+          <path d="m148 178 4 10-11 2m177-58 9 1-2 10" stroke="#2a6bf5"/>
+          <path d="M163 170v29l65 33 67-33v-29" fill="#bad7ff" stroke="#376fe5"/>
+          <path d="M228 232v-34l67-28v29Z" fill="#4b89f5"/>
+          <path d="m163 170 65-33 67 33-67 33Z" fill="#fff" stroke="#376fe5"/>
+          <path d="m179 189 22 11" stroke="#2057df" stroke-width="4"/>
+          <path d="M174 151v-24l54-29 55 29v24l-55 29Z" fill="#175de3" stroke="#175de3"/>
+          <path d="m174 127 54-29 55 29-55 29Z" fill="#69b8ff"/><path d="M174 127v24l54 29v-24Z" fill="#3184fc"/>
+          <path d="m205 129 21 10 27-15m-1 0-14-1m14 1-3 8" stroke="#fff" stroke-width="4"/>
+          <g fill="#fff" stroke="#2d70ec" stroke-width="2.5">
+            <path id="puff" d="M61 116a19 19 0 0 1-4-38 29 29 0 0 1 57 4 17 17 0 1 1 1 34Z"/>
+            <use href="#puff" transform="translate(296 -20) scale(.88)"/>
+          </g>
+          <path d="M87 78v25m-10-10 10 10 10-10m275-1V66m-10 10 10-10 10 10" stroke="#2365df" stroke-width="4"/>
+          <g fill="#2467ed"><circle cx="35" cy="183" r="4"/><circle cx="368" cy="235" r="5"/><circle cx="186" cy="44" r="3"/></g>
+          <path d="M409 157h14m-7-7v14M90 219h16m-8-8v16m163-183h12m-6-6v12" stroke="#5c96ed"/>
+        </g>
+      </svg>
+      <p class="caption">完整下载至本机，再上传到目标网盘。<br>源文件始终保留。</p>
+    </div>
+    <form id="login" action="/api/login" method="post" aria-labelledby="login-title">
+      <h1 id="login-title">登录管理台</h1>
+      <p id="key-hint">在运行服务的设备上执行 <code>cloudmove key</code>，获取本机管理口令。</p>
+      <label for="key">管理口令</label>
+      <div class="secret"><input name="key" id="key" required type="password" autocomplete="current-password" enterkeyhint="done" placeholder="输入管理口令" aria-describedby="key-hint login-error"><button type="button" class="plain square reveal" aria-pressed="false" aria-label="显示管理口令"><svg aria-hidden="true"><use href="#eye"/></svg></button></div>
+      <p class="error" id="login-error" role="alert"></p>
+      <button type="submit" class="primary wide">登录管理台<svg aria-hidden="true"><use href="#arrow"/></svg></button>
+      <p class="small notice"><svg aria-hidden="true"><use href="#safe"/></svg>请勿在此输入网盘账号密码</p>
+    </form>
+  </section>
+  <div id="work" hidden class="wrap">
+    <div class="row work-heading"><h1 id="work-title" tabindex="-1">迁移工作台</h1><p class="small row"><svg aria-hidden="true"><use href="#disk"/></svg>缓存盘可用 <b id="free">—</b></p></div>
+    <p id="network" class="error" role="alert"></p>
+    <div class="layout">
+      <section class="panel" id="storage">
+        <div class="row section-heading"><h2>我的网盘</h2><span class="count" id="account-count"></span></div>
+        <ul role="list" id="accounts"></ul>
+        <p id="no-accounts">添加网盘账号，选择要迁移的文件。</p>
+        <button type="button" class="wide soft" id="add"><svg aria-hidden="true"><use href="#plus"/></svg>添加网盘</button>
+      </section>
+      <section class="panel" id="composer">
+        <h2 id="new-title">新建迁移</h2>
+        <form id="transfer" method="post" action="/api/start" aria-labelledby="new-title">
+          <div class="route">
+            <div class="side">
+              <label for="src">来源网盘</label><select name="src" id="src" required></select>
+              <label for="srcPath">文件或文件夹</label><div class="path"><input name="srcPath" id="srcPath" placeholder="/选择源文件" required pattern="/.*" spellcheck="false" autocorrect="off" autocapitalize="none"><button type="button" class="soft" id="pick-src" aria-label="浏览来源文件">浏览</button></div>
+            </div>
+            <div class="bridge"><svg aria-hidden="true"><use href="#disk"/></svg><span>本地中转</span></div>
+            <div class="side">
+              <label for="dst">目标网盘</label><select name="dst" id="dst" required></select>
+              <label for="dstDir">保存目录</label><div class="path"><input name="dstDir" id="dstDir" value="/" required pattern="/.*" spellcheck="false" autocorrect="off" autocapitalize="none"><button type="button" class="soft" id="pick-dst" aria-label="浏览目标目录">浏览</button></div>
+            </div>
+          </div>
+          <div class="actions row"><p class="small">路径以 / 开头。逐个文件下载、上传并校验，保留源文件。</p><button class="primary" type="submit">开始迁移<svg aria-hidden="true"><use href="#arrow"/></svg></button></div>
+          <p id="transfer-error" class="error" role="alert"></p><p id="feedback" role="status"></p>
+        </form>
+      </section>
+    </div>
+    <section id="queue" class="panel">
+      <div class="row section-heading"><h2>迁移任务</h2><span id="task-count" class="count"></span><button id="refresh" class="plain push" type="button"><svg aria-hidden="true"><use href="#reload-icon"/></svg>刷新</button></div>
+      <div id="no-tasks"><svg aria-hidden="true"><use href="#folder"/></svg><p>还没有迁移任务</p><span class="small">开始迁移后，在这里查看进度或恢复中断的任务。</span></div>
+      <ol id="tasks" role="list"></ol>
+      <p role="alert" id="resume-error" class="error"></p>
+    </section>
+  </div>
+</main>
+<dialog id="account" aria-labelledby="account-title">
+  <form method="dialog" class="row dialog-title"><h1 id="account-title">添加网盘</h1><button class="plain square push" aria-label="关闭" type="submit"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+  <form id="connect" action="/api/connect" method="post" aria-labelledby="account-title">
+    <fieldset class="choices"><legend>网盘类型</legend>
+      <input id="pk" type="radio" name="kind" value="pikpak" checked class="sr"><label for="pk">PikPak</label>
+      <input id="pan" type="radio" name="kind" value="115" class="sr"><label for="pan">115</label>
+      <input id="bd" type="radio" name="kind" value="baidu" class="sr"><label for="bd">百度网盘</label>
+    </fieldset>
+    <label for="alias">账号别名</label><small id="name-help">1–40 个字母、汉字、数字、下划线或短横线。重新登录时沿用原别名。</small>
+    <input id="alias" name="name" required autofocus autocomplete="on" pattern="[\p{L}\p{N}_\-]{1,40}" aria-describedby="name-help" autocapitalize="none" spellcheck="false" autocorrect="off" placeholder="例如：家庭相册">
+    <fieldset class="choices" id="auth-method"><legend>登录方式</legend>
+      <input id="auth-main" type="radio" name="mode" value="main" checked class="sr"><label id="main-label" for="auth-main">邮箱密码</label>
+      <input id="auth-alt" type="radio" name="mode" value="token" class="sr"><label id="alt-label" for="auth-alt">刷新令牌</label>
+    </fieldset>
+    <div id="password-group">
+      <label for="email">PikPak 邮箱</label><input id="email" name="email" type="email" inputmode="email" required autocomplete="username" enterkeyhint="next" spellcheck="false">
+      <label for="password">PikPak 密码</label><div class="secret"><input id="password" name="password" required type="password" autocomplete="current-password" enterkeyhint="done"><button type="button" class="plain square reveal" aria-label="显示密码" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button></div>
+    </div>
+    <div id="token-group" hidden><label for="token" id="token-label">Refresh Token</label><input id="token" name="token" type="password" autocomplete="off" required disabled></div>
+    <div id="cookie-group" hidden>
+      <label for="cookie">百度网盘 Cookie</label>
+      <small id="cookie-help">粘贴自己在 pan.baidu.com 的完整 Cookie，需包含 BDUSS 和 STOKEN。它等同于登录凭据，请勿分享。</small>
+      <div class="secret"><input id="cookie" name="cookie" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" aria-describedby="cookie-help" required disabled><button type="button" class="plain square reveal" aria-label="显示百度 Cookie" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button></div>
+    </div>
+    <label for="route">网络连接</label>
+    <select id="route" name="route">
+      <option value="" id="network-default">跟随服务设置</option>
+      <option value="direct">始终直连</option>
+      <option value="custom">为此账号指定代理</option>
+    </select>
+    <div id="proxy-group" hidden>
+      <label for="proxy">代理地址</label>
+      <small id="proxy-help">填写运行 CloudMove 的机器可访问的 HTTP、HTTPS 或 SOCKS5 代理。密钥随账号加密保存。</small>
+      <div class="secret"><input id="proxy" name="proxy" type="password" autocomplete="off" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="http://127.0.0.1:7890" aria-describedby="proxy-help" required disabled><button type="button" class="plain square reveal" aria-label="显示代理地址" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button></div>
+    </div>
+    <div id="approval" hidden>
+      <img id="qr" alt="请使用 115 手机应用扫码登录" width="200" height="200">
+      <p id="poll-status" role="status"></p>
+    </div>
+    <p id="connect-error" tabindex="-1" role="alert" class="error"></p>
+    <button type="submit" class="primary wide" id="connect-btn">登录并添加</button>
+  </form>
+</dialog>
+<dialog id="disconnect" aria-labelledby="remove-title">
+  <h1 id="remove-title">断开网盘连接？</h1><p id="remove-text"></p>
+  <p class="small">断开后，需使用相同别名重新登录原账号才能继续迁移。</p>
+  <p id="remove-error" class="error" role="alert"></p>
+  <form method="dialog" class="row"><button type="submit" autofocus class="push">取消</button><button type="button" id="remove" class="danger">确认断开</button></form>
+</dialog>
+<dialog id="browse" aria-labelledby="browse-title">
+  <form method="dialog" class="row dialog-title"><h1 id="browse-title">选择文件</h1><button type="submit" class="plain square push" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+  <div class="row bar"><button type="button" class="soft" id="up">上一级</button><span id="location" tabindex="-1"></span></div>
+  <p id="list-error" class="error" role="alert"></p>
+  <p id="list-info" role="status" class="small"></p>
+  <ul role="list" id="files"></ul>
+  <div class="row"><button type="button" id="root">回到根目录</button><button id="use-dir" type="button" class="primary push">选择当前目录</button></div>
+</dialog>
+</body>
+</html>
