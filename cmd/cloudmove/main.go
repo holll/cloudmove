@@ -20,6 +20,7 @@ import (
 	"github.com/holll/cloudmove/internal/accounts"
 	"github.com/holll/cloudmove/internal/drive"
 	"github.com/holll/cloudmove/internal/local"
+	"github.com/holll/cloudmove/internal/notify"
 	"github.com/holll/cloudmove/internal/transfer"
 	"github.com/holll/cloudmove/internal/web"
 )
@@ -133,16 +134,22 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	engine, err := transfer.New(dir, a.Lookup)
+	notifier, err := notify.FromEnv()
 	if err != nil {
 		return err
 	}
-	defer engine.Close()
+	defer notifier.Close()
 	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+	// Persisted work must not start if binding the management port fails.
+	engine, err := transfer.New(dir, a.Lookup, transfer.WithNotify(notifier.Send))
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
 	srv := &http.Server{Handler: web.New(key, dir, a, engine), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

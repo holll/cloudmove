@@ -65,7 +65,7 @@
           <path d="M409 157h14m-7-7v14M90 219h16m-8-8v16m163-183h12m-6-6v12" stroke="#5c96ed"/>
         </g>
       </svg>
-      <p class="caption">完整下载至本机，再上传到目标网盘。<br>源文件始终保留。</p>
+      <p class="caption">完整下载至本机，再上传到目标网盘。<br>默认保留源文件。</p>
     </div>
     <form id="login" action="/api/login" method="post" aria-labelledby="login-title">
       <h1 id="login-title">登录管理台</h1>
@@ -101,19 +101,44 @@
               <label for="dstDir">保存目录</label><div class="path"><input name="dstDir" id="dstDir" value="/" required pattern="/.*" spellcheck="false" autocorrect="off" autocapitalize="none"><button type="button" class="soft" id="pick-dst" aria-label="浏览目标目录">浏览</button></div>
             </div>
           </div>
-          <div class="actions row"><p class="small">路径以 / 开头。逐个文件下载、上传并校验，保留源文件。</p><button class="primary" type="submit">开始迁移<svg aria-hidden="true"><use href="#arrow"/></svg></button></div>
+          <div class="actions row">
+            <div class="source-option">
+              <div class="row"><input type="checkbox" name="deleteSource" id="delete-source" disabled autocomplete="off" aria-describedby="source-help"><label for="delete-source">校验成功后删除源文件</label></div>
+              <p class="small" id="source-help">默认保留源文件。路径以 / 开头。</p>
+            </div>
+            <button class="primary" type="submit" id="enqueue">加入队列<svg aria-hidden="true"><use href="#arrow"/></svg></button>
+          </div>
           <p id="transfer-error" class="error" role="alert"></p><p id="feedback" role="status"></p>
         </form>
       </section>
     </div>
     <section id="queue" class="panel">
-      <div class="row section-heading"><h2>迁移任务</h2><span id="task-count" class="count"></span><button id="refresh" class="plain push" type="button"><svg aria-hidden="true"><use href="#reload-icon"/></svg>刷新</button></div>
-      <div id="no-tasks"><svg aria-hidden="true"><use href="#folder"/></svg><p>还没有迁移任务</p><span class="small">开始迁移后，在这里查看进度或恢复中断的任务。</span></div>
+      <div class="row section-heading"><h2 id="queue-title" tabindex="-1">迁移队列</h2><span id="task-count" class="count"></span><button id="refresh" class="plain push" type="button"><svg aria-hidden="true"><use href="#reload-icon"/></svg>刷新</button></div>
+      <div id="auth-hold" class="row" hidden>
+        <div><h3>账号需要验证，整个队列已暂停</h3><p class="small">请查看任务提示，必要时断开并用原别名重新登录同一账号。确认账号可用后再恢复队列。</p></div>
+        <button id="unblock" class="primary" type="button">恢复队列</button>
+      </div>
+      <p id="queue-feedback" role="status" class="small"></p>
+      <p role="alert" id="queue-error" class="error"></p>
+      <div id="no-tasks"><svg aria-hidden="true"><use href="#folder"/></svg><p>还没有迁移任务</p><span class="small">添加任务后，在这里查看进度或管理队列。</span></div>
       <ol id="tasks" role="list"></ol>
-      <p role="alert" id="resume-error" class="error"></p>
     </section>
   </div>
 </main>
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-note">
+  <h1 id="confirm-title"></h1>
+  <div class="confirm-paths"><bdi id="confirm-from"></bdi><bdi id="confirm-to"></bdi></div>
+  <p id="confirm-note"></p>
+  <form id="confirm-form" method="dialog" aria-labelledby="confirm-title">
+    <div id="confirm-field" hidden>
+      <label for="confirm-source">输入完整源路径（不含账号名）</label>
+      <code id="confirm-example"></code>
+      <input id="confirm-source" name="confirmSource" aria-invalid="false" aria-describedby="confirm-example" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="none" required disabled>
+    </div>
+    <p id="confirm-error" class="error" role="alert"></p>
+    <div class="row"><button type="button" class="push" id="go-back" autofocus>返回</button><button type="submit" class="danger" id="proceed">确认操作</button></div>
+  </form>
+</dialog>
 <dialog id="account" aria-labelledby="account-title">
   <form method="dialog" class="row dialog-title"><h1 id="account-title">添加网盘</h1><button class="plain square push" aria-label="关闭" type="submit"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
   <form id="connect" action="/api/connect" method="post" aria-labelledby="account-title">

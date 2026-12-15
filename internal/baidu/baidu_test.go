@@ -17,7 +17,7 @@ func TestAdapter(t *testing.T) {
 	if _, err := Login(t.Context(), " "); !errors.Is(err, sdk.ErrAuth) {
 		t.Fatal(err)
 	}
-	if translate(sdk.ErrNotFound) != drive.ErrNotFound || translate(sdk.ErrAuth) != sdk.ErrAuth {
+	if translate(sdk.ErrNotFound) != drive.ErrNotFound || !errors.Is(translate(sdk.ErrAuth), drive.ErrAuth) {
 		t.Fatal("error class changed")
 	}
 	f := file(sdk.File{ID: "100", Name: "照片", Size: 24, MD5: "a"})

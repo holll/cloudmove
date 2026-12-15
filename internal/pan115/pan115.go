@@ -4,7 +4,10 @@ package pan115
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -70,7 +73,7 @@ func Login(ctx context.Context, cookie string, rt ...http.RoundTripper) (drive.D
 	// LoginCheck performs an SSO login that may invalidate other devices.
 	user, err := a.client(ctx).GetUser()
 	if err != nil || user == nil || strconv.FormatInt(user.UserID, 10) != a.id {
-		return nil, failure(ctx, "账号验证")
+		return nil, failure(ctx, "账号验证", err)
 	}
 	return a, nil
 }
@@ -81,6 +84,25 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 // only net/http's transport. Limit the SDK's range-verification loop.
 func (a *account) client(ctx context.Context) *sdk.Pan115Client {
 	c := sdk.New(sdk.WithClient(&http.Client{Transport: a.rt, Timeout: 45 * time.Second, CheckRedirect: noRedirect}), sdk.UA(sdk.UA115Browser), sdk.WithUpload(ctx, func(n int64) { drive.Report(ctx, n) })).ImportCredential(&a.cr)
+	// CheckErr in the SDK can return only the server's free-form error
+	// text. Classify structured failures before it discards status and errno.
+	c.Client.OnAfterResponse(func(_ *resty.Client, r *resty.Response) error {
+		if class := drive.HTTPClass(r.StatusCode()); class != nil {
+			return class
+		}
+		var v struct {
+			Errno json.Number `json:"errno"`
+			Code  json.Number `json:"code"`
+		}
+		if json.Unmarshal(r.Body(), &v) == nil {
+			for _, code := range []json.Number{v.Errno, v.Code} {
+				if n, e := code.Int64(); e == nil && isAuth(sdk.GetErr(int(n))) {
+					return drive.ErrAuth
+				}
+			}
+		}
+		return nil
+	})
 	initCalls := 0
 	c.Client.OnBeforeRequest(func(_ *resty.Client, r *resty.Request) error {
 		if r.URL == sdk.ApiUploadInit {
@@ -95,9 +117,24 @@ func (a *account) client(ctx context.Context) *sdk.Pan115Client {
 	return c
 }
 
-func failure(ctx context.Context, op string) error {
+func isAuth(err error) bool {
+	for _, target := range []error{drive.ErrAuth, sdk.ErrNotLogin, sdk.ErrBadCookie, sdk.ErrLoginTwoStepVerify, sdk.ErrCredentialInvalid, sdk.ErrSessionExited, sdk.ErrFailedToLogin, sdk.ErrDoesLoggedOut, sdk.ErrRepeatLogin} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+func failure(ctx context.Context, op string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	var ne net.Error
+	switch {
+	case isAuth(err):
+		return fmt.Errorf("115 %s失败：%w", op, drive.ErrAuth)
+	case errors.Is(err, drive.ErrTemporary) || errors.As(err, &ne):
+		return fmt.Errorf("115 %s失败：%w", op, drive.ErrTemporary)
 	}
 	return errors.New("115 " + op + "失败，请检查网络或登录状态")
 }
@@ -119,7 +156,7 @@ func children(ctx context.Context, c *sdk.Pan115Client, id string) ([]entry, err
 		req := c.NewRequest().ForceContentType("application/json")
 		page, err := sdk.GetFiles(req, id, sdk.WithOffset(int64(len(rows))), sdk.WithLimit(500))
 		if err != nil || page == nil || !page.State || string(page.CategoryID) != id || page.Offset != len(rows) {
-			return nil, failure(ctx, "读取目录")
+			return nil, failure(ctx, "读取目录", err)
 		}
 		if count == -1 {
 			count = page.Count
@@ -184,7 +221,7 @@ func resolve(ctx context.Context, c *sdk.Pan115Client, p string, mkdir bool) (en
 			}
 			id, err := c.Mkdir(current.ID, name)
 			if err != nil || id == "" || id == "0" {
-				return entry{}, failure(ctx, "创建目录")
+				return entry{}, failure(ctx, "创建目录", err)
 			}
 			next = entry{File: drive.File{ID: id, Name: name, Dir: true}}
 		}
@@ -253,7 +290,7 @@ func (a *account) Upload(ctx context.Context, local, dir string) error {
 	defer f.Close()
 	// The SDK consumes *os.File synchronously; never release the cache while it is uploading.
 	if err := c.RapidUploadOrByMultipart(dest.ID, st.Name(), st.Size(), f, sdk.UploadMultipartWithThreadsNum(1)); err != nil {
-		return failure(ctx, "上传")
+		return failure(ctx, "上传", err)
 	}
 	return ctx.Err()
 }
@@ -272,7 +309,7 @@ func (a *account) Download(ctx context.Context, remote, local string) error {
 	}
 	info, err := c.DownloadWithUA(item.pick, sdk.UA115Browser)
 	if err != nil || info == nil || !info.Url.Valid || int64(info.FileSize) != item.Size || info.FileName != item.Name || info.PickCode != "" && info.PickCode != item.pick {
-		return failure(ctx, "确认下载信息")
+		return failure(ctx, "确认下载信息", err)
 	}
 	return fetch(ctx, info, local, a.rt)
 }
@@ -299,4 +336,28 @@ func fetch(ctx context.Context, info *sdk.DownloadInfo, local string, rt http.Ro
 		req.AddCookie(cookie)
 	}
 	return drive.Fetch(ctx, req, &http.Client{Transport: rt, CheckRedirect: noRedirect, Timeout: 24 * time.Hour}, local)
+}
+
+func (*account) CanRemoveSource() bool { return true }
+func (a *account) RemoveSource(ctx context.Context, p string, expected drive.File) error {
+	id, err := strconv.ParseUint(expected.ID, 10, 64)
+	if !drive.SameSource(p, expected, expected, "sha1") || err != nil || id == 0 || strconv.FormatUint(id, 10) != expected.ID {
+		return drive.ErrSourceChanged
+	}
+	c := a.client(ctx)
+	current, err := resolve(ctx, c, p, false)
+	if err != nil {
+		return err
+	}
+	if !drive.SameSource(p, expected, current.File, "sha1") {
+		return drive.ErrSourceChanged
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	// Delete submits fid[0] to /rb/delete. Never call CleanRecycleBin.
+	if err = c.Delete(current.ID); err != nil {
+		return failure(ctx, "回收源文件", err)
+	}
+	return nil
 }

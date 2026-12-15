@@ -133,6 +133,17 @@ func TestWebThroughBaiduSDKToLocal(t *testing.T) {
 	if err != nil || len(restored.List()) != 1 {
 		t.Fatal("restore", err)
 	}
+	for _, input := range []string{
+		`{"src":"本地","srcPath":"/样本.txt","dst":"工作盘","dstDir":"/备份","deleteSource":true}`,
+		`{"src":"工作盘","srcPath":"/样本.txt","dst":"本地","dstDir":"/备份","deleteSource":true,"confirmSource":"/样本.txt"}`,
+	} {
+		if w := request(h, "start", input, c); w.Code != 400 {
+			t.Fatalf("unsafe cleanup accepted: %s", w.Body.String())
+		}
+	}
+	if w := request(h, "unblock", `{}`, nil); w.Code != 401 {
+		t.Fatalf("unauthorized control: %d", w.Code)
+	}
 	post("start", `{"src":"工作盘","srcPath":"/样本.txt","dst":"本地","dstDir":"/备份"}`)
 	for deadline := time.Now().Add(8 * time.Second); ; {
 		var state struct{ Tasks []transfer.Task }

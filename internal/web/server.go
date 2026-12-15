@@ -148,7 +148,18 @@ func (s *server) route(r *http.Request, session string) (any, error) {
 		if tasks == nil {
 			tasks = []transfer.Task{}
 		}
-		return obj{"accounts": s.acc.List(), "network": s.acc.Network(), "tasks": tasks, "freeBytes": freeBytes(s.dir)}, nil
+		blocked, err := s.engine.AuthPaused()
+		if err != nil {
+			return nil, errors.New("无法读取队列状态")
+		}
+		list := s.acc.List()
+		removable := []string{}
+		for _, a := range list {
+			if d, err := s.acc.Lookup(a.Name); err == nil && transfer.CanRemove(d) {
+				removable = append(removable, a.Name)
+			}
+		}
+		return obj{"accounts": list, "authPaused": blocked, "removable": removable, "network": s.acc.Network(), "tasks": tasks, "freeBytes": freeBytes(s.dir)}, nil
 	case "/api/connect":
 		q, err := decode[accounts.Login](r)
 		if err != nil {
@@ -166,9 +177,21 @@ func (s *server) route(r *http.Request, session string) (any, error) {
 		if err != nil {
 			return nil, errors.New("无法判断任务状态")
 		}
+		blocked, err := s.engine.AuthPaused()
+		if err != nil {
+			return nil, errors.New("无法判断队列状态")
+		}
 		for _, t := range tasks {
-			if t.Status == "running" || t.Status == "scanning" {
-				return nil, errors.New("请等待迁移任务结束再断开账号")
+			if t.Src != q.Name && t.Dst != q.Name {
+				continue
+			}
+			switch t.Status {
+			case "running", "scanning", "pausing", "canceling":
+				return nil, errors.New("请先暂停正在使用该账号的任务")
+			case "queued", "retry", "disk":
+				if !blocked {
+					return nil, errors.New("请先暂停使用该账号的排队任务")
+				}
 			}
 		}
 		return obj{}, s.acc.Disconnect(q.Name)
@@ -209,7 +232,10 @@ func (s *server) route(r *http.Request, session string) (any, error) {
 		}
 		return obj{"files": files}, nil
 	case "/api/start":
-		q, err := decode[struct{ Src, SrcPath, Dst, DstDir string }](r)
+		q, err := decode[struct {
+			Src, SrcPath, Dst, DstDir, ConfirmSource string
+			DeleteSource                             bool
+		}](r)
 		if err != nil || !valid(q.SrcPath) || !valid(q.DstDir) || q.Src == q.Dst {
 			return nil, errors.New("请选择两个不同账号，并填写有效的绝对路径")
 		}
@@ -221,16 +247,26 @@ func (s *server) route(r *http.Request, session string) (any, error) {
 		if _, err = s.acc.Lookup(q.Dst); err != nil {
 			return nil, err
 		}
-		id, err := s.engine.Start(q.Src, q.SrcPath, q.Dst, q.DstDir)
+		if q.DeleteSource && q.ConfirmSource != q.SrcPath {
+			return nil, errors.New("请准确确认需要清理的源路径")
+		}
+		id, err := s.engine.Enqueue(q.Src, q.SrcPath, q.Dst, q.DstDir, q.DeleteSource)
 		return obj{"id": id}, err
-	case "/api/resume":
+	case "/api/unblock":
+		if _, err := decode[struct{}](r); err != nil {
+			return nil, err
+		}
+		s.change.Lock()
+		defer s.change.Unlock()
+		return obj{}, s.engine.Unblock()
+	case "/api/resume", "/api/pause", "/api/cancel", "/api/delete":
 		q, err := decode[struct{ ID int64 }](r)
 		if err != nil || q.ID <= 0 {
 			return nil, errors.New("任务编号无效")
 		}
 		s.change.Lock()
 		defer s.change.Unlock()
-		return obj{}, s.engine.Resume(q.ID)
+		return obj{}, s.engine.Control(q.ID, path.Base(r.URL.Path))
 	}
 	return nil, errors.New("未知操作")
 }

@@ -20,13 +20,18 @@ import (
 type Disk struct{ root *os.Root }
 
 func Open(dir string) (*Disk, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
 	r, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
 	return &Disk{r}, nil
 }
-func (d *Disk) Close() error { return d.root.Close() }
+func (d *Disk) LocalRoot() string { return d.root.Name() }
+func (d *Disk) Close() error      { return d.root.Close() }
 func relative(p string) (string, error) {
 	if p == "/" {
 		return ".", nil
@@ -37,34 +42,56 @@ func relative(p string) (string, error) {
 	}
 	return filepath.Localize(s)
 }
-func metadata(p string, i os.FileInfo) drive.File {
-	return drive.File{ID: p, Name: path.Base(p), Dir: i.IsDir(), Size: i.Size()}
+func metadata(root *os.Root, name, p string, i os.FileInfo) (drive.File, error) {
+	v := drive.File{ID: p, Name: path.Base(p), Dir: i.IsDir(), Size: i.Size()}
+	if i.Mode().IsRegular() {
+		id, err := fileID(root, name, i)
+		if err != nil {
+			return drive.File{}, err
+		}
+		v.ID = id
+	}
+	return v, nil
 }
 func (d *Disk) Stat(c context.Context, p string) (drive.File, error) {
 	s, err := relative(p)
 	if err != nil {
 		return drive.File{}, err
 	}
-	i, err := d.root.Lstat(s)
+	return stat(c, d.root, s, p)
+}
+func stat(c context.Context, root *os.Root, s, p string) (drive.File, error) {
+	i, err := root.Lstat(s)
 	if errors.Is(err, fs.ErrNotExist) {
 		return drive.File{}, drive.ErrNotFound
 	}
 	if err != nil {
 		return drive.File{}, err
 	}
-	v := metadata(p, i)
+	v, err := metadata(root, s, p, i)
+	if err != nil {
+		return drive.File{}, err
+	}
 	if !i.IsDir() {
 		if !i.Mode().IsRegular() {
 			return drive.File{}, errors.New("不支持链接和特殊文件")
 		}
-		f, err := d.root.Open(s)
+		f, err := root.Open(s)
 		if err != nil {
 			return drive.File{}, err
 		}
 		defer f.Close()
+		before, e := f.Stat()
+		if e != nil || !os.SameFile(i, before) {
+			return drive.File{}, drive.ErrSourceChanged
+		}
 		h := sha1.New()
 		if _, err = io.Copy(h, reader{c, f}); err != nil {
 			return drive.File{}, err
+		}
+		after, e := f.Stat()
+		if e != nil || !after.ModTime().Equal(i.ModTime()) || after.Size() != i.Size() {
+			return drive.File{}, drive.ErrSourceChanged
 		}
 		v.Hashes = map[string]string{"sha1": fmt.Sprintf("%x", h.Sum(nil))}
 	}
@@ -91,7 +118,11 @@ func (d *Disk) List(c context.Context, p string) ([]drive.File, error) {
 		if !i.IsDir() && !i.Mode().IsRegular() {
 			continue
 		}
-		out = append(out, metadata(path.Join(p, i.Name()), i))
+		v, err := metadata(d.root, filepath.Join(s, i.Name()), path.Join(p, i.Name()), i)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }

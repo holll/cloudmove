@@ -9,6 +9,8 @@ import (
 	"os"
 )
 
+var errReadInterrupted = errors.New("文件读取中断")
+
 type tracking struct {
 	size   int64
 	report func(int64)
@@ -56,7 +58,10 @@ func Copy(ctx context.Context, dst io.Writer, src io.Reader) error {
 			break
 		}
 		if err != nil {
-			return errors.New("文件读取中断")
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errReadInterrupted
 		}
 	}
 	if bounded && done != p.size {
@@ -79,10 +84,13 @@ func Fetch(ctx context.Context, req *http.Request, client *http.Client, local st
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("下载连接失败，请检查代理或更新会话")
+		return fmt.Errorf("下载连接失败：%w", ErrTemporary)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if class := HTTPClass(resp.StatusCode); class != nil {
+			return fmt.Errorf("下载服务 HTTP %d：%w", resp.StatusCode, class)
+		}
 		return fmt.Errorf("下载服务返回 HTTP %d", resp.StatusCode)
 	}
 	if p, ok := ctx.Value(progressKey{}).(tracking); ok && resp.ContentLength >= 0 && resp.ContentLength != p.size {
@@ -98,6 +106,9 @@ func Fetch(ctx context.Context, req *http.Request, client *http.Client, local st
 		}
 	}()
 	err = Copy(ctx, f, resp.Body)
+	if errors.Is(err, errReadInterrupted) {
+		return errors.Join(fmt.Errorf("下载中断：%w", ErrTemporary), f.Close())
+	}
 	if err == nil {
 		err = f.Sync()
 	}

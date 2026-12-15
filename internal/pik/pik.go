@@ -4,9 +4,13 @@ package pik
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/holll/cloudmove/internal/drive"
@@ -50,7 +54,10 @@ func Login(ctx context.Context, email, password, refresh string, save func(pikpa
 	}
 	if s.UserID == "" {
 		me, err := c.Me(ctx)
-		if err != nil || me.ID == "" {
+		if err != nil {
+			return nil, safe(ctx, err, "账号验证")
+		}
+		if me.ID == "" {
 			return nil, errors.New("无法确认 PikPak 账号 ID")
 		}
 		s.UserID = me.ID
@@ -68,7 +75,7 @@ func Open(s pikpak.Session, save func(pikpak.Session) error, rt ...http.RoundTri
 	a := &account{id: s.UserID}
 	a.client = pikpak.NewWithTransport(s, func(next pikpak.Session) error {
 		if next.UserID != a.id || next.UserID == "" {
-			return errors.New("PikPak 刷新身份不一致，请重新绑定")
+			return fmt.Errorf("PikPak 刷新身份不一致：%w", drive.ErrAuth)
 		}
 		if save != nil {
 			return save(next)
@@ -78,6 +85,10 @@ func Open(s pikpak.Session, save func(pikpak.Session) error, rt ...http.RoundTri
 	return a
 }
 
+// The SDK keeps its apiError type private. Read only the fixed numeric
+// prefix; never expose the provider's error name, body or signed URL.
+var apiStatus = regexp.MustCompile(`PikPak HTTP ([0-9]{3})，错误码 ([0-9]+) `)
+
 func safe(ctx context.Context, err error, op string) error {
 	if err == nil {
 		return nil
@@ -85,11 +96,27 @@ func safe(ctx context.Context, err error, op string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if errors.Is(err, pikpak.ErrAuth) {
-		return errors.New("PikPak 认证失败或需要人机验证，请检查登录状态")
+	var ne net.Error
+	var class error
+	switch {
+	case errors.Is(err, drive.ErrAuth):
+		class = drive.ErrAuth
+	case errors.Is(err, pikpak.ErrNetwork) || errors.As(err, &ne):
+		class = drive.ErrTemporary
+	default:
+		if m := apiStatus.FindStringSubmatch(err.Error()); m != nil {
+			status, _ := strconv.Atoi(m[1])
+			class = drive.HTTPClass(status)
+			if m[2] == "9" || m[2] == "10" || m[2] == "4002" || m[2] == "4126" || strings.Contains(err.Error(), "操作频繁") {
+				class = drive.ErrAuth
+			}
+		}
+		if class == nil && errors.Is(err, pikpak.ErrAuth) {
+			class = drive.ErrAuth
+		}
 	}
-	if errors.Is(err, pikpak.ErrNetwork) {
-		return errors.New("PikPak 网络请求失败")
+	if class != nil {
+		return fmt.Errorf("PikPak %s失败：%w", op, class)
 	}
 	return errors.New("PikPak " + op + "失败")
 }
@@ -216,4 +243,33 @@ func (a *account) Upload(ctx context.Context, local, dir string) error {
 		return errors.New("无法确认 PikPak 上传结果")
 	}
 	return nil
+}
+
+func (*account) CanRemoveSource() bool { return true }
+func (a *account) RemoveSource(ctx context.Context, p string, expected drive.File) error {
+	if !drive.SameSource(p, expected, expected, "gcid") {
+		return drive.ErrSourceChanged
+	}
+	// List checks every parent_id, rejects duplicates and collects all pages.
+	rows, err := a.List(ctx, path.Dir(p))
+	if err != nil {
+		return err
+	}
+	for _, current := range rows {
+		if current.Name != expected.Name {
+			continue
+		}
+		if !drive.SameSource(p, expected, current, "gcid") {
+			return drive.ErrSourceChanged
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		// Do not allow automatic SDK replays of the one-shot trash request.
+		old := a.client.NoRetry
+		a.client.NoRetry = true
+		defer func() { a.client.NoRetry = old }()
+		return safe(ctx, a.client.Trash(ctx, pikpak.File{ID: current.ID}), "回收源文件")
+	}
+	return drive.ErrNotFound
 }

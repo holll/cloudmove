@@ -213,19 +213,19 @@ func TestInterrupted(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-src.blocked
-	if _, err = e.Start("src", "/", "dst", "/"); err == nil {
-		t.Fatal("parallel jobs")
+	next, err := e.Start("src", "/", "dst", "/two")
+	if err != nil || next <= id {
+		t.Fatal(next, err)
 	}
 	if err = e.Close(); err != nil {
 		t.Fatal(err)
 	}
 	src.blocked = nil
 	e = openPair(t, dir, src, dst)
-	waitTask(t, e, "interrupted")
-	if err = e.Resume(id); err != nil {
-		t.Fatal(err)
-	}
 	waitTask(t, e, "done")
+	if dst.uploads != 2 || src.downloads != 3 {
+		t.Fatal(dst.uploads, src.downloads)
+	}
 }
 func TestDigests(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sample")
@@ -238,7 +238,7 @@ func TestDigests(t *testing.T) {
 	if err != nil || sums["gcid"] != fmt.Sprintf("%x", sha1.Sum(append(x[:], y[:]...))) || sums["sha1"] != fmt.Sprintf("%x", sha1.Sum(b)) || sums["md5"] != fmt.Sprintf("%x", md5.Sum(b)) {
 		t.Fatal(sums, err)
 	}
-	if checkSpace(t.TempDir(), 1<<62) == nil {
+	if (spacePolicy{free: diskFree}).check(t.TempDir(), 1<<62, false, false) == nil {
 		t.Fatal("disk guard")
 	}
 }

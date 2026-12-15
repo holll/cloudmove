@@ -4,7 +4,19 @@ const titles = { pikpak: 'PikPak', '115': '115 网盘', baidu: '百度网盘', l
 const routes = { system: '系统环境', direct: '直连', proxy: '代理' };
 const phases = { download: '下载', upload: '上传', verifySource: '校验下载文件', verifyCache: '复核本地缓存', verifyTarget: '校验目标文件' };
 let defaults = {};
-const stages = { scanning: '扫描中', running: '迁移中', failed: '失败', interrupted: '已中断', done: '已完成' };
+const stages = {
+  queued: '排队中', scanning: '扫描中', running: '迁移中', retry: '等待重试', disk: '等待空间',
+  pausing: '正在暂停', paused: '已暂停', canceling: '正在取消', canceled: '已取消',
+  auth: '待验证', failed: '失败', interrupted: '已中断', done: '已完成'
+};
+const controls = {
+  pause: ['queued', 'scanning', 'running', 'retry', 'disk'],
+  resume: ['paused', 'failed', 'interrupted', 'retry'],
+  cancel: ['queued', 'scanning', 'running', 'retry', 'disk', 'paused', 'auth', 'interrupted', 'failed'],
+  delete: ['done', 'canceled', 'failed', 'interrupted']
+};
+const controlNames = { pause: '暂停', resume: '继续', cancel: '取消', delete: '删除记录' };
+let removable = new Set();
 const login = $('login'), connect = $('connect'), transfer = $('transfer');
 const account = $('account'), browse = $('browse');
 let active = false, refreshID = 0, refreshTimer, accountSnapshot, taskSnapshot;
@@ -82,8 +94,12 @@ const draftKey = 'cloudmove.route';
 function draft() {
   try { return JSON.parse(sessionStorage.getItem(draftKey)) || {}; } catch { return {}; }
 }
+function routeData() {
+  return { src: $('src').value, srcPath: $('srcPath').value, dst: $('dst').value, dstDir: $('dstDir').value };
+}
 function saveDraft() {
-  try { sessionStorage.setItem(draftKey, JSON.stringify(Object.fromEntries(new FormData(transfer)))); } catch { /* optional storage */ }
+  // Never persist consent to remove source data, including in a browser-restored form.
+  try { sessionStorage.setItem(draftKey, JSON.stringify(routeData())); } catch { /* optional storage */ }
 }
 function lock(reason) {
   active = false;
@@ -96,7 +112,10 @@ function lock(reason) {
   $('login-error').textContent = reason;
   $('accounts').replaceChildren(); $('tasks').replaceChildren(); $('files').replaceChildren();
   $('src').replaceChildren(); $('dst').replaceChildren(); transfer.reset();
-  $('feedback').textContent = $('transfer-error').textContent = $('resume-error').textContent = '';
+  $('feedback').textContent = $('transfer-error').textContent = '';
+  $('queue-feedback').textContent = $('queue-error').textContent = '';
+  $('auth-hold').hidden = true;
+  removable.clear();
   accountSnapshot = taskSnapshot = null;
   mask(login);
 }
@@ -179,50 +198,112 @@ function currentProgress(item, task) {
   row.append(bar);
   item.append(row);
 }
+// Key rows by task ID and only replace their read-only contents on progress updates.
+// Action buttons keep their identity, focus and in-flight state between polls.
+function taskRow(task) {
+  const item = node('li'), info = node('div', 'task-info'), tools = node('div', 'task-tools');
+  item.dataset.id = task.id;
+  item.tabIndex = -1;
+  item.setAttribute('aria-label', `任务 ${task.id}`);
+  for (const [action, label] of Object.entries(controlNames)) {
+    const btn = button(['pause', 'resume'].includes(action) ? 'soft' : 'plain', label, () => control(item, btn, action));
+    btn.dataset.action = action;
+    btn.setAttribute('aria-label', `${label} · 任务 ${task.id}`);
+    tools.append(btn);
+  }
+  item.append(info, tools);
+  return item;
+}
+function taskDetails(info, task) {
+  const { id, status } = task;
+  const tag = node('span', 'status', stages[status] || status);
+  tag.dataset.status = status;
+  const head = node('div', 'row task-head');
+  head.append(node('b', 'serial', `#${id}`), tag);
+  if (task.deleteSource) head.append(node('strong', 'source-risk', '逐文件校验后删除源文件'));
+  const path = node('div', 'task-path');
+  path.append(node('bdi', '', `${task.src}:${task.srcPath}`), icon('arrow'), node('bdi', '', `${task.dst}:${task.dstDir}`));
+  info.replaceChildren(head, path);
+  if (task.total > 0 || status === 'scanning' || status === 'done') {
+    const progress = node('div', 'small progress-summary', status === 'scanning' ? '正在扫描源目录' :
+      `${task.done || 0} / ${task.total || 0} 个文件 · ${size(task.bytes)}`);
+    const bar = node('progress');
+    bar.setAttribute('aria-label', `任务 ${id} 文件进度`);
+    if (status !== 'scanning') {
+      bar.max = task.total || 1;
+      bar.value = status === 'done' ? bar.max : (task.done || 0);
+    }
+    progress.append(bar);
+    info.append(progress);
+  }
+  if (task.current && !['done', 'canceled'].includes(status)) info.append(node('p', 'small', `当前：${task.current}`));
+  if (status === 'running') currentProgress(info, task);
+  const notes = [];
+  if (status === 'disk') notes.push('请释放缓存盘空间，队列将自动重新检查。');
+  if (task.attempts > 0) notes.push(`尝试次数：${task.attempts}`);
+  if (task.retryAt > 0 && ['retry', 'disk'].includes(status)) {
+    notes.push(`下次${status === 'disk' ? '检查' : '重试'}：${new Date(task.retryAt * 1000).toLocaleString('zh-CN', { hour12: false })}`);
+  }
+  if (notes.length) info.append(node('p', 'small', notes.join(' · ')));
+  if (task.error) info.append(node('p', 'error', task.error));
+}
 function renderTasks(tasks) {
   const snapshot = JSON.stringify(tasks);
   if (snapshot === taskSnapshot) return;
   taskSnapshot = snapshot;
   $('task-count').textContent = tasks.length;
   $('no-tasks').hidden = tasks.length > 0;
-  const oldRows = new Map(Array.from($('tasks').children, el => [el.dataset.id, el]));
+  const list = $('tasks'), focus = document.activeElement;
+  const focusedRow = list.contains(focus) ? focus.closest('li') : null;
+  const rows = new Map(Array.from(list.children, el => [el.dataset.id, el]));
+  const finished = [];
   for (const [index, task] of tasks.entries()) {
     const id = String(task.id);
-    const item = oldRows.get(id) || node('li');
-    oldRows.delete(id);
-    item.dataset.id = id;
-    if ($('tasks').children[index] !== item) $('tasks').insertBefore(item, $('tasks').children[index] || null);
+    const item = rows.get(id) || taskRow(task);
+    rows.delete(id);
+    if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
     const signature = JSON.stringify(task);
     if (item.dataset.snapshot === signature) continue;
+    if (item.dataset.status && item.dataset.status !== 'done' && task.status === 'done') finished.push('#' + id);
+    item.dataset.status = task.status;
     item.dataset.snapshot = signature;
-    const path = node('div', 'task-path');
-    path.append(node('b', '', `#${id}   ${task.src}:${task.srcPath}`), node('span', '', `→  ${task.dst}:${task.dstDir}`));
-    const progress = node('div', 'small', `${task.done || 0} / ${task.total || 0} 个文件 · ${size(task.bytes)}`);
-    const bar = node('progress');
-    bar.setAttribute('aria-label', `任务 ${id} 文件进度`);
-    if (task.status !== 'scanning') {
-      bar.max = task.total || 1;
-      bar.value = task.status === 'done' ? bar.max : (task.done || 0);
-    }
-    progress.append(bar);
-    const status = node('div', 'task-status'), tag = node('span', '', stages[task.status] || task.status);
-    tag.dataset.status = task.status;
-    status.append(tag);
-    if (['failed', 'interrupted'].includes(task.status)) {
-      const resume = button('soft', '恢复', () => submit(resume, $('resume-error'), async () => {
-        await api('resume', { id: task.id });
-        await refresh();
-      }));
-      resume.setAttribute('aria-label', `恢复任务 ${id}`);
-      status.append(resume);
-    }
-    item.replaceChildren(path, progress, status);
-    if (task.current && task.status !== 'done') item.append(node('p', 'small current', `当前：${task.current}`));
-    currentProgress(item, task);
-    if (task.error) item.append(node('p', 'error', task.error));
+    taskDetails(item.firstElementChild, task);
+    const tools = item.lastElementChild;
+    for (const btn of tools.children) btn.hidden = !controls[btn.dataset.action].includes(task.status);
+    tools.hidden = !tools.querySelector('button:not([hidden])');
   }
-  for (const item of oldRows.values()) item.remove();
+  for (const item of rows.values()) item.remove();
+  if (focusedRow) {
+    if (!focusedRow.isConnected) $('queue-title').focus();
+    else if (focus.hidden) focusedRow.focus();
+    else if (document.activeElement !== focus) focus.focus();
+  }
+  if (finished.length) $('queue-feedback').textContent = `任务 ${finished.join('、')} 已完成。`;
 }
+function control(item, btn, action) {
+  const task = JSON.parse(item.dataset.snapshot);
+  const run = async () => {
+    if (!item.isConnected || !controls[action].includes(item.dataset.status)) throw new Error('任务状态已变化，请返回队列查看。');
+    await api(action, { id: task.id });
+    $('queue-feedback').textContent = `任务 #${task.id}：已提交${controlNames[action]}请求。`;
+    await refresh();
+  };
+  $('queue-error').textContent = '';
+  if (action === 'delete') {
+    confirmAction(task, `删除任务 #${task.id} 的记录？`, '将清理本任务的记录和本地缓存。已上传的文件不受影响，删除后无法继续此任务。', '删除记录', run);
+  } else if (action === 'cancel') {
+    confirmAction(task, `取消任务 #${task.id}？`, '取消后无法继续此任务。已上传的文件不会撤回，已删除的源文件不会恢复。', '取消任务', run);
+  } else if (action === 'resume' && task.deleteSource) {
+    confirmAction(task, `继续任务 #${task.id}？`, '此任务会在每个文件校验成功后立即删除对应源文件，不删除文件夹。', '确认继续', run);
+  } else {
+    submit(btn, $('queue-error'), run);
+  }
+}
+$('unblock').addEventListener('click', () => submit($('unblock'), $('queue-error'), async () => {
+  await api('unblock');
+  $('queue-feedback').textContent = '已请求恢复队列。';
+  await refresh();
+}));
 async function refresh() {
   const request = ++refreshID;
   clearTimeout(refreshTimer);
@@ -237,9 +318,15 @@ async function refresh() {
     $('network').textContent = '';
     $('free').textContent = size(data.freeBytes);
     defaults = data.network || {};
+    removable = new Set(data.removable || []);
     renderAccounts(data.accounts || []);
-    renderTasks(data.tasks || []);
-    if (data.tasks?.some(t => ['running', 'scanning'].includes(t.status))) delay = 1000;
+    updateSourceOption();
+    if (data.authPaused && $('auth-hold').hidden) $('queue-feedback').textContent = '账号需要验证，整个队列已暂停。';
+    $('auth-hold').hidden = !data.authPaused;
+    const tasks = data.tasks || [];
+    renderTasks(tasks);
+    if (tasks.some(t => ['running', 'scanning', 'pausing', 'canceling'].includes(t.status))) delay = 1000;
+    else if (tasks.some(t => ['queued', 'retry', 'disk', 'auth'].includes(t.status))) delay = 5000;
   } catch (e) {
     if (request !== refreshID) return;
     if (active) $('network').textContent = message(e);
@@ -428,20 +515,96 @@ function pick(side) {
 }
 browse.addEventListener('close', () => { listing?.abort(); $('files').replaceChildren(); });
 for (const side of ['src', 'dst']) $('pick-' + side).addEventListener('click', () => pick(side));
-transfer.addEventListener('input', () => {
+const confirmation = $('confirm'), challenge = $('confirm-source'), removeSource = $('delete-source');
+function invalidSource(invalid) {
+  challenge.setAttribute('aria-invalid', String(invalid));
+  challenge.setAttribute('aria-describedby', invalid ? 'confirm-example confirm-error' : 'confirm-example');
+}
+challenge.addEventListener('input', () => { invalidSource(false); $('confirm-error').textContent = ''; });
+$('go-back').addEventListener('click', () => confirmation.close());
+confirmation.addEventListener('close', () => {
+  challenge.value = '';
+  $('confirm-form').onsubmit = null;
+  removeSource.checked = false;
+  updateSourceOption();
+});
+function confirmAction(task, title, note, label, run, requirePath = false) {
+  $('confirm-title').textContent = title;
+  $('confirm-note').textContent = note;
+  $('confirm-from').textContent = `来源  ${task.src}:${task.srcPath}`;
+  $('confirm-to').textContent = `目标  ${task.dst}:${task.dstDir}`;
+  $('proceed').textContent = label;
+  $('confirm-error').textContent = '';
+  $('confirm-field').hidden = challenge.disabled = !requirePath;
+  $('confirm-example').textContent = requirePath ? task.srcPath : '';
+  invalidSource(false);
+  $('confirm-form').onsubmit = e => {
+    e.preventDefault();
+    if (requirePath && challenge.value !== task.srcPath) {
+      $('confirm-error').textContent = '源路径不一致，请按照上方路径完整输入。';
+      invalidSource(true);
+      challenge.focus();
+      return;
+    }
+    submit($('proceed'), $('confirm-error'), async () => {
+      $('go-back').disabled = true;
+      try {
+        await run();
+        confirmation.close();
+      } finally { $('go-back').disabled = false; }
+    });
+  };
+  confirmation.showModal();
+}
+function normalizedRoute() {
+  const data = routeData();
+  for (const key of ['srcPath','dstDir']) data[key] = data[key].replace(/\/+$/, '') || '/';
+  return data;
+}
+function updateSourceOption() {
+  const { src, dst, srcPath } = normalizedRoute();
+  let reason = '';
+  if (!src || !dst) reason = '请选择来源和目标网盘。';
+  else if (src === dst) reason = '来源和目标不能为同一账号。';
+  else if (!removable.has(src)) reason = '此来源不支持删除源文件。';
+  else if (srcPath === '/') reason = '不能删除网盘根目录下的全部文件。';
+  else if (!srcPath.startsWith('/') || srcPath.includes('\\') || srcPath.slice(1).split('/').some(s => !s || s === '.' || s === '..')) reason = '请选择有效的绝对路径。';
+  removeSource.disabled = Boolean(reason);
+  if (reason) removeSource.checked = false;
+  $('source-help').textContent = removeSource.checked
+    ? '每个文件校验成功后立即删除对应源文件，不删除文件夹。'
+    : '默认保留源文件。' + (reason || '路径以 / 开头。');
+  $('source-help').classList.toggle('source-risk', removeSource.checked);
+}
+transfer.addEventListener('input', e => {
   $('transfer-error').textContent = $('feedback').textContent = '';
+  if (e.target !== removeSource) removeSource.checked = false;
+  updateSourceOption();
   saveDraft();
 });
 transfer.addEventListener('submit', e => {
   e.preventDefault();
-  submit(e.submitter || transfer.querySelector('[type=submit]'), $('transfer-error'), async () => {
-    $('feedback').textContent = '';
-    const data = Object.fromEntries(new FormData(transfer));
-    if (data.src === data.dst) { $('dst').focus(); throw new Error('请选择两个不同的网盘账号。'); }
-    for (const key of ['srcPath', 'dstDir']) data[key] = data[key].replace(/\/+$/, '') || '/';
-    const result = await api('start', data);
-    $('feedback').textContent = `已创建任务 #${result.id}，可在下方查看进度。`;
+  $('feedback').textContent = $('transfer-error').textContent = '';
+  const data = normalizedRoute();
+  if (data.src === data.dst) {
+    $('transfer-error').textContent = '请选择两个不同的网盘账号。';
+    $('dst').focus();
+    return;
+  }
+  async function start(body = data) {
+    const result = await api('start', body);
+    $('feedback').textContent = `任务 #${result.id} 已加入队列。`;
     await refresh();
-  });
+  }
+  if (!removeSource.checked) return submit($('enqueue'), $('transfer-error'), start);
+  confirmAction(data, '确认逐个删除源文件？',
+    '每个文件在目标端校验成功后立即清理对应源文件，不等整批完成。' +
+    (data.src === '本地' ? '本地文件不进入系统回收站。' : '源文件将移入网盘回收站。') +
+    '文件夹保留。中途失败或取消不会恢复已清理的文件。',
+    '确认删除并加入队列', async () => {
+      if (!removeSource.checked || removeSource.disabled || !removable.has(data.src) || data.srcPath === '/' ||
+          JSON.stringify(normalizedRoute()) !== JSON.stringify(data)) throw new Error('路径或账号权限已变化，请返回重新选择。');
+      await start({ ...data, deleteSource: true, confirmSource: challenge.value });
+    }, true);
 });
 refresh();

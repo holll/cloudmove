@@ -4,7 +4,10 @@ package baidu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 
 	sdk "github.com/holll/baidudriver/pkg/baidu"
 	"github.com/holll/cloudmove/internal/drive"
@@ -25,7 +28,7 @@ func Login(ctx context.Context, cookie string, rt ...http.RoundTripper) (drive.D
 	client := newClient(cookie, rt)
 	user, err := client.User(ctx)
 	if err != nil {
-		return nil, err
+		return nil, translate(err)
 	}
 	return &disk{Client: client, uk: user.UK.String()}, nil
 }
@@ -41,7 +44,27 @@ func file(f sdk.File) drive.File {
 	}
 	return result
 }
+
+// The cookie SDK returns sanitized text (no typed status) for network
+// failures and HTTP statuses other than 401. Match its exact format only.
+var apiStatus = regexp.MustCompile(`^百度网盘 [a-z0-9_]* HTTP ([0-9]{3})$`)
+
 func translate(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sdk.ErrAuth) {
+		return fmt.Errorf("%w：%w", sdk.ErrAuth, drive.ErrAuth)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || err.Error() == "百度网盘网络请求失败" {
+		return fmt.Errorf("百度网盘：%w", drive.ErrTemporary)
+	}
+	if m := apiStatus.FindStringSubmatch(err.Error()); m != nil {
+		status, _ := strconv.Atoi(m[1])
+		if class := drive.HTTPClass(status); class != nil {
+			return fmt.Errorf("百度网盘 HTTP %d：%w", status, class)
+		}
+	}
 	if errors.Is(err, sdk.ErrNotFound) {
 		return drive.ErrNotFound
 	}
@@ -72,4 +95,13 @@ func (d *disk) Download(ctx context.Context, remote, local string) error {
 }
 func (d *disk) Upload(ctx context.Context, local, dir string) error {
 	return translate(d.Client.UploadWithProgress(ctx, local, dir, func(n int64) { drive.Report(ctx, n) }))
+}
+
+func (d *disk) Mkdir(ctx context.Context, p string) error { return translate(d.Client.Mkdir(ctx, p)) }
+
+// The pinned SDK has no recycle-by-ID operation. Never emulate that with a
+// path-only delete: a replacement may have appeared since verification.
+func (*disk) CanRemoveSource() bool { return false }
+func (*disk) RemoveSource(context.Context, string, drive.File) error {
+	return drive.ErrRemoveUnsupported
 }

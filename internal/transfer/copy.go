@@ -16,8 +16,10 @@ import (
 )
 
 type item struct {
-	Remote string
-	File   drive.File
+	Remote   string
+	File     drive.File
+	Verified map[string]string `json:",omitempty"`
+	TargetID string            `json:",omitempty"`
 }
 
 // A partial scan has no destination side effects and is discarded on retry.
@@ -46,7 +48,7 @@ func (e *Engine) scan(ctx context.Context, src drive.Driver, t Task) error {
 		if depth > 256 {
 			return errors.New("目录嵌套过深")
 		}
-		raw, err := json.Marshal(item{remote, f})
+		raw, err := json.Marshal(item{Remote: remote, File: f})
 		if err != nil {
 			return err
 		}
@@ -76,7 +78,7 @@ func (e *Engine) scan(ctx context.Context, src drive.Driver, t Task) error {
 	if err = walk(t.SrcPath, start, root, 0); err != nil {
 		return err
 	}
-	_, err = e.db.Exec(`UPDATE tasks SET status='running',total=?,planned=1 WHERE id=?`, total, t.ID)
+	_, err = e.db.Exec(`UPDATE tasks SET status='running',total=?,planned=1 WHERE id=? AND status='scanning'`, total, t.ID)
 	return err
 }
 
@@ -94,7 +96,8 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 		var id int64
 		var rel string
 		var raw []byte
-		err := e.db.QueryRow(`SELECT id,rel,metadata FROM files WHERE task=? AND done=0 ORDER BY id LIMIT 1`, t.ID).Scan(&id, &rel, &raw)
+		var removing bool
+		err := e.db.QueryRow(`SELECT id,rel,metadata,removing FROM files WHERE task=? AND done=0 ORDER BY id LIMIT 1`, t.ID).Scan(&id, &rel, &raw, &removing)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -119,11 +122,18 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 				err = ensureDir(ctx, dst, target)
 			}
 		} else {
+			if !validName(it.File.Name) || path.Base(it.Remote) != it.File.Name || path.Base(target) != it.File.Name || (it.Remote != t.SrcPath && it.Remote != path.Join(t.SrcPath, rel)) {
+				return errors.New("清单文件路径不匹配")
+			}
 			if t.Src == t.Dst && it.Remote == target {
 				return errors.New("源与目标相同")
 			}
 			n, size = 1, it.File.Size
-			err = e.copyOne(ctx, src, dst, it, target, t.ID, id)
+			if removing {
+				err = e.reconcile(ctx, src, dst, it, target, t.ID, id)
+			} else {
+				err = e.copyOne(ctx, src, dst, it, target, t.ID, id, t.DeleteSource)
+			}
 			e.live.clear()
 		}
 		if err != nil {
@@ -158,18 +168,21 @@ func (e *Engine) markDone(task, id int64, n int, size int64) error {
 	if _, err = tx.Exec(`UPDATE files SET done=1 WHERE id=?`, id); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE tasks SET done=done+?,bytes=bytes+? WHERE id=?`, n, size, task); err != nil {
+	if _, err = tx.Exec(`UPDATE tasks SET attempts=0,done=done+?,bytes=bytes+? WHERE id=?`, n, size, task); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, target string, task, id int64) error {
+func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, target string, task, id int64, remove bool) error {
 	f, err := src.Stat(ctx, it.Remote)
 	if err != nil {
 		return fmt.Errorf("源文件：%w", err)
 	}
-	if f.Dir || f.Size < 0 || f.Name != path.Base(target) || f.Size != it.File.Size || (it.File.ID != "" && f.ID != it.File.ID) {
+	// Before v0.2 local files used absolute virtual paths as IDs. Keep
+	// non-destructive manifests resumable and retain any persisted digest.
+	legacyPath := !remove && localRoot(src) != "" && it.File.ID == it.Remote
+	if f.Dir || f.Size < 0 || f.Name != path.Base(target) || f.Size != it.File.Size || (!legacyPath && it.File.ID != "" && f.ID != it.File.ID) {
 		return errors.New("源文件已变化，请重新扫描")
 	}
 	for alg, h := range it.File.Hashes {
@@ -179,6 +192,9 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 	}
 	if !hasHash(f) {
 		return errors.New("缺少可信源文件摘要，无法校验")
+	}
+	if remove && (it.File.ID == "" || f.ID == "") {
+		return errors.New("源文件没有稳定标识，不能清理")
 	}
 	parent := filepath.Join(e.cache, strconv.FormatInt(task, 10))
 	dir := filepath.Join(parent, strconv.FormatInt(id, 10))
@@ -198,14 +214,14 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 			}
 		}
 		// If no cache remains to reconcile, a common verified digest is sufficient.
-		if _, statErr := os.Lstat(local); same && errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Lstat(local); !remove && same && errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
 	} else if !errors.Is(err, drive.ErrNotFound) {
 		return fmt.Errorf("检查目标：%w", err)
 	}
 	// Persist the strong source identity even when the original listing had no digest.
-	raw, err := json.Marshal(item{it.Remote, f})
+	raw, err := json.Marshal(item{Remote: it.Remote, File: f})
 	if err != nil {
 		return err
 	}
@@ -219,7 +235,7 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 		return err
 	}
 	phase := func(name string) context.Context { return e.live.phase(ctx, task, it.Remote, name, f.Size) }
-	sums, err := stage(ctx, src, it.Remote, local, f, phase)
+	sums, err := e.stage(ctx, src, it.Remote, local, f, phase)
 	if err != nil {
 		return err
 	}
@@ -230,7 +246,7 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 	// succeeded remotely even if the connection failed before its response.
 	out, err := dst.Stat(ctx, target)
 	if errors.Is(err, drive.ErrNotFound) {
-		if err = dst.Upload(phase("upload"), local, path.Dir(target)); err != nil {
+		if err = e.space.write(phase("upload"), localRoot(dst), f.Size, true, func(c context.Context) error { return dst.Upload(c, local, path.Dir(target)) }); err != nil {
 			return fmt.Errorf("上传：%w", err)
 		}
 		phase("verifyTarget")
@@ -242,7 +258,17 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 	if out.Name != f.Name || out.Dir || out.Size != f.Size || !matches(out, sums) {
 		return errors.New("目标文件名、大小或摘要不匹配，已保留缓存，未覆盖目标")
 	}
-	if err = os.Remove(local); err != nil {
+	if remove {
+		if err = e.removeVerified(ctx, src, dst, item{Remote: it.Remote, File: f, Verified: sums, TargetID: out.ID}, target, task, id); err != nil {
+			return err
+		}
+	}
+	return clearCache(local)
+}
+func clearCache(local string) error {
+	dir := filepath.Dir(local)
+	parent := filepath.Dir(dir)
+	if err := os.Remove(local); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("清理缓存：%w", err)
 	}
 	_ = os.Remove(dir)
@@ -250,7 +276,7 @@ func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, ta
 	return nil
 }
 
-func stage(ctx context.Context, src drive.Driver, remote, local string, f drive.File, phase func(string) context.Context) (map[string]string, error) {
+func (e *Engine) stage(ctx context.Context, src drive.Driver, remote, local string, f drive.File, phase func(string) context.Context) (map[string]string, error) {
 	_, err := os.Lstat(local)
 	if errors.Is(err, os.ErrNotExist) {
 		dir := filepath.Dir(local)
@@ -261,13 +287,10 @@ func stage(ctx context.Context, src drive.Driver, remote, local string, f drive.
 		if err = os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		if err = checkSpace(dir, f.Size); err != nil {
-			return nil, err
-		}
-		if err = src.Download(phase("download"), remote, tmp); err != nil {
+		defer os.Remove(tmp)
+		if err = e.space.write(phase("download"), dir, f.Size, false, func(c context.Context) error { return src.Download(c, remote, tmp) }); err != nil {
 			return nil, fmt.Errorf("下载：%w", err)
 		}
-		defer os.Remove(tmp)
 		phase("verifySource")
 		sums, err := digest(ctx, tmp, f.Size)
 		if err != nil {

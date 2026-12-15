@@ -86,14 +86,3 @@ func digest(ctx context.Context, p string, size int64) (map[string]string, error
 	}
 	return map[string]string{"sha1": hex.EncodeToString(sha.Sum(nil)), "gcid": hex.EncodeToString(gcid.Sum(nil)), "md5": hex.EncodeToString(md.Sum(nil))}, nil
 }
-
-func checkSpace(dir string, size int64) error {
-	free, err := diskFree(dir)
-	if err != nil {
-		return err
-	}
-	if free < uint64(size)+(256<<20) {
-		return errors.New("缓存空间不足，需容纳完整文件并预留 256 MiB")
-	}
-	return nil
-}

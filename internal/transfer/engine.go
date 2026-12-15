@@ -1,4 +1,4 @@
-// Package transfer copies complete files through a private local cache. It never removes source files.
+// Package transfer copies complete files through a private local cache.
 package transfer
 
 import (
@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/holll/cloudmove/internal/drive"
@@ -18,18 +19,21 @@ import (
 )
 
 type Task struct {
-	Progress *Progress `json:"progress,omitempty"`
-	ID       int64     `json:"id"`
-	Src      string    `json:"src"`
-	SrcPath  string    `json:"srcPath"`
-	Dst      string    `json:"dst"`
-	DstDir   string    `json:"dstDir"`
-	Status   string    `json:"status"`
-	Current  string    `json:"current"`
-	Error    string    `json:"error"`
-	Done     int       `json:"done"`
-	Total    int       `json:"total"`
-	Bytes    int64     `json:"bytes"`
+	DeleteSource bool      `json:"deleteSource"`
+	Attempts     int       `json:"attempts"`
+	RetryAt      int64     `json:"retryAt"`
+	Progress     *Progress `json:"progress,omitempty"`
+	ID           int64     `json:"id"`
+	Src          string    `json:"src"`
+	SrcPath      string    `json:"srcPath"`
+	Dst          string    `json:"dst"`
+	DstDir       string    `json:"dstDir"`
+	Status       string    `json:"status"`
+	Current      string    `json:"current"`
+	Error        string    `json:"error"`
+	Done         int       `json:"done"`
+	Total        int       `json:"total"`
+	Bytes        int64     `json:"bytes"`
 }
 
 type Engine struct {
@@ -39,6 +43,12 @@ type Engine struct {
 	lookup func(string) (drive.Driver, error)
 	mu     sync.Mutex
 	active context.CancelFunc
+	wake   chan struct{}
+	worker bool
+	fault  error
+	notify func(string)
+	space  spacePolicy
+	now    func() time.Time
 	closed bool
 	wg     sync.WaitGroup
 }
@@ -54,11 +64,50 @@ CREATE TABLE IF NOT EXISTS files (
  id INTEGER PRIMARY KEY,task INTEGER NOT NULL,rel TEXT NOT NULL,metadata BLOB NOT NULL,
  done INTEGER DEFAULT 0,UNIQUE(task,rel));
 CREATE INDEX IF NOT EXISTS files_next ON files(task,done,id);
-UPDATE tasks SET status='interrupted' WHERE status IN ('running','scanning');`
+CREATE TABLE IF NOT EXISTS queue (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_id INTEGER NOT NULL, blocked INTEGER DEFAULT 0);
+INSERT OR IGNORE INTO queue(singleton,last_id) SELECT 1,coalesce(max(id),0) FROM tasks;`
 
-func New(dir string, lookup func(string) (drive.Driver, error)) (*Engine, error) {
+// Upgrade v0.1 without automatically running old interrupted transfers. DDL
+// and version advance are one transaction, even on power loss.
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	switch version {
+	case 0:
+		_, err = tx.Exec(`ALTER TABLE tasks ADD COLUMN delete_source INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE tasks ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE tasks ADD COLUMN disk_need INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE tasks ADD COLUMN disk_dest INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE files ADD COLUMN removing INTEGER NOT NULL DEFAULT 0;
+ UPDATE tasks SET status='interrupted' WHERE status IN ('running','scanning');
+ PRAGMA user_version=1;`)
+	case 1:
+		_, err = tx.Exec(`UPDATE tasks SET status=CASE status WHEN 'pausing' THEN 'paused' WHEN 'canceling' THEN 'canceled' ELSE 'queued' END WHERE status IN ('scanning','running','pausing','canceling')`)
+	default:
+		return errors.New("任务数据库版本过高，请升级 CloudMove")
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func New(dir string, lookup func(string) (drive.Driver, error), options ...Option) (*Engine, error) {
 	if lookup == nil || dir == "" {
 		return nil, errors.New("缺少数据目录或驱动")
+	}
+	policy, err := readPolicy()
+	if err != nil {
+		return nil, err
 	}
 	root, err := filepath.Abs(dir)
 	if err != nil {
@@ -77,7 +126,18 @@ func New(dir string, lookup func(string) (drive.Driver, error)) (*Engine, error)
 		db.Close()
 		return nil, err
 	}
-	return &Engine{db: db, cache: cache, lookup: lookup}, nil
+	if err = migrate(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	e := &Engine{db: db, cache: cache, lookup: lookup, space: policy, now: time.Now, wake: make(chan struct{}, 1)}
+	for _, option := range options {
+		option(e)
+	}
+	e.mu.Lock()
+	e.signal()
+	e.mu.Unlock()
+	return e, nil
 }
 
 func privateDir(p string) error {
@@ -112,72 +172,8 @@ func validPath(p string) bool {
 	return true
 }
 
-func (e *Engine) Start(src, srcPath, dst, dstDir string) (int64, error) {
-	if strings.TrimSpace(src) == "" || strings.TrimSpace(dst) == "" || !validPath(srcPath) || !validPath(dstDir) {
-		return 0, errors.New("请选择账号并填写有效绝对路径")
-	}
-	if src == dst && (srcPath == "/" || dstDir == "/" || dstDir == srcPath || strings.HasPrefix(dstDir, srcPath+"/") || strings.HasPrefix(srcPath, dstDir+"/")) {
-		return 0, errors.New("同一账号的源路径和目标目录不能重叠")
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed || e.active != nil {
-		return 0, errors.New("迁移引擎已关闭或有任务执行中")
-	}
-	res, err := e.db.Exec(`INSERT INTO tasks(src,src_path,dst,dst_dir,status) VALUES(?,?,?,?,'scanning')`, src, srcPath, dst, dstDir)
-	if err != nil {
-		return 0, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	e.launch(Task{ID: id, Src: src, SrcPath: srcPath, Dst: dst, DstDir: dstDir, Status: "scanning"})
-	return id, nil
-}
-
-func (e *Engine) Resume(id int64) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed || e.active != nil {
-		return errors.New("迁移引擎已关闭或有任务执行中")
-	}
-	t := Task{ID: id}
-	err := e.db.QueryRow(`UPDATE tasks SET status=CASE planned WHEN 1 THEN 'running' ELSE 'scanning' END,error='' WHERE id=? AND status IN ('failed','interrupted') RETURNING src,src_path,dst,dst_dir,status`, id).Scan(&t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("找不到可恢复的任务")
-	}
-	if err != nil {
-		return err
-	}
-	e.launch(t)
-	return nil
-}
-
-// launch runs under mu; no new jobs can be registered after Close starts.
-func (e *Engine) launch(t Task) {
-	ctx, cancel := context.WithCancel(context.Background())
-	e.active = cancel
-	e.wg.Go(func() {
-		defer cancel()
-		err := e.run(ctx, t)
-		e.live.clear()
-		status, message := "done", ""
-		if err != nil {
-			status, message = "failed", err.Error()
-			if ctx.Err() != nil {
-				status, message = "interrupted", ""
-			}
-		}
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		_, _ = e.db.Exec(`UPDATE tasks SET status=?,error=?,current=CASE WHEN ?='done' THEN '' ELSE current END WHERE id=?`, status, message, status, t.ID)
-		e.active = nil
-	})
-}
-
 func (e *Engine) Tasks() ([]Task, error) {
-	rows, err := e.db.Query(`SELECT id,src,src_path,dst,dst_dir,status,current,error,done,total,bytes FROM tasks ORDER BY id DESC`)
+	rows, err := e.db.Query(`SELECT id,src,src_path,dst,dst_dir,status,current,error,done,total,bytes,delete_source,attempts,retry_at FROM tasks ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +181,7 @@ func (e *Engine) Tasks() ([]Task, error) {
 	out := []Task{}
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.ID, &t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status, &t.Current, &t.Error, &t.Done, &t.Total, &t.Bytes); err != nil {
+		if err := rows.Scan(&t.ID, &t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status, &t.Current, &t.Error, &t.Done, &t.Total, &t.Bytes, &t.DeleteSource, &t.Attempts, &t.RetryAt); err != nil {
 			return nil, err
 		}
 		e.live.attach(&t)
@@ -196,12 +192,16 @@ func (e *Engine) Tasks() ([]Task, error) {
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.closed = true
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
 	if e.active != nil {
 		e.active()
 	}
 	e.mu.Unlock()
 	e.wg.Wait()
-	return e.db.Close()
+	return errors.Join(e.fault, e.db.Close())
 }
 
 func (e *Engine) run(ctx context.Context, t Task) error {
@@ -212,6 +212,9 @@ func (e *Engine) run(ctx context.Context, t Task) error {
 	dst, err := e.lookup(t.Dst)
 	if err != nil {
 		return fmt.Errorf("目标账号：%w", err)
+	}
+	if t.DeleteSource && (t.Src == t.Dst || t.SrcPath == "/" || !CanRemove(src)) {
+		return drive.ErrRemoveUnsupported
 	}
 	if t.Status == "scanning" {
 		if err = e.scan(ctx, src, t); err != nil {

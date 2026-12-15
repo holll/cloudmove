@@ -316,7 +316,7 @@ func (s *Store) Disconnect(name string) error {
 	if err := s.commit(name, record{Kind: old.Kind, Identity: old.Identity}); err != nil {
 		return errors.New("无法保存账号信息")
 	}
-	a.d = nil
+	a.disconnected.Store(true)
 	delete(s.active, name)
 	return nil
 }
@@ -343,5 +343,5 @@ func (s *Store) Lookup(name string) (drive.Driver, error) {
 	if a := s.active[name]; a != nil {
 		return a, nil
 	}
-	return nil, errors.New("请先连接网盘账号")
+	return nil, fmt.Errorf("请先连接网盘账号：%w", drive.ErrAuth)
 }
