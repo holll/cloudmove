@@ -21,10 +21,10 @@ CloudMove 是一款个人网盘迁移工具。在网页上选择来源和目标�
 | macOS | `darwin_amd64.tar.gz` | `darwin_arm64.tar.gz`（Apple 芯片） |
 | Windows | `windows_amd64.zip` | `windows_arm64.zip` |
 
-Linux 用 `uname -m` 确认架构。在下载目录内，以 v0.1.1 Linux ARM64 为例：
+Linux 用 `uname -m` 确认架构。在下载目录内，以 v0.2.0 Linux ARM64 为例：
 
 ```sh
-pkg=cloudmove_v0.1.1_linux_arm64.tar.gz
+pkg=cloudmove_v0.2.0_linux_arm64.tar.gz
 grep -F "  $pkg" SHA256SUMS | sha256sum -c - && tar -xzf "$pkg" cloudmove
 ./cloudmove version
 ```
