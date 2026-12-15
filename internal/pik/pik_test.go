@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/holll/cloudmove/internal/drive"
-	"github.com/holll/pikpakdriver/pkg/pikpak"
+	"github.com/holll/cloudmove/internal/pikpak"
 )
 
 type fake func(*http.Request) string
@@ -107,7 +107,7 @@ func TestRefusals(t *testing.T) {
 	if _, err := d.List(ctx, "/"); err == nil || calls != 2 {
 		t.Fatal("different account accepted")
 	}
-	d = Open(pikpak.Session{UserID: "me", Access: "token", Captcha: "x", CaptchaExpiresAt: 1 << 40}, nil)
+	d = Open(pikpak.Session{UserID: "me", Access: "token", Captcha: "x"}, nil)
 	for _, p := range []string{"/a", "/a/../b", "id:ab"} {
 		if _, err := d.Stat(ctx, p); err == nil || errors.Is(err, drive.ErrNotFound) {
 			t.Fatal(err)
@@ -124,16 +124,16 @@ func TestInjectedTransportAndProgress(t *testing.T) {
 	content := strings.Repeat("a", 256<<10)
 	rt := fake(func(r *http.Request) string {
 		switch r.URL.Host + r.URL.Path {
-		case "user.mypikpak.net/v1/auth/token":
+		case "user.mypikpak.com/v1/auth/token":
 			return `{"sub":"one","access_token":"access","refresh_token":"rotated"}`
-		case "user.mypikpak.net/v1/shield/captcha/init":
+		case "user.mypikpak.com/v1/shield/captcha/init":
 			return `{"captcha_token":"captcha","expires_in":3600}`
-		case "api-drive.mypikpak.net/drive/v1/files":
+		case "api-drive.mypikpak.com/drive/v1/files":
 			if r.Method == "POST" {
 				return `{"file":{"id":"new"},"resumable":{"params":{"access_key_id":"id","access_key_secret":"secret","security_token":"token","endpoint":"mypikpak.com","bucket":"bucket","key":"test"}}}`
 			}
 			return `{"files":[{"id":"old","name":"old","kind":"drive#file","size":262144}]}`
-		case "api-drive.mypikpak.net/drive/v1/files/old":
+		case "api-drive.mypikpak.com/drive/v1/files/old":
 			return `{"id":"old","name":"old","kind":"drive#file","size":262144,"web_content_link":"https://cdn.invalid/test"}`
 		case "cdn.invalid/test":
 			return content
@@ -170,5 +170,40 @@ func TestInjectedTransportAndProgress(t *testing.T) {
 		if err != nil || count < 2 || previous != int64(len(content)) {
 			t.Fatal(stage, err, count, previous)
 		}
+	}
+}
+
+func TestPasswordLoginUsesAndroidIdentity(t *testing.T) {
+	ctx := t.Context()
+	var steps []string
+	mock(t, func(r *http.Request) string {
+		steps = append(steps, r.Method+" "+r.URL.Host+r.URL.Path)
+		if r.Header.Get("User-Agent") != "ANDROID-com.pikcloud.pikpak/1.21.0" ||
+			r.Header.Get("X-Client-Id") != "YNxT9w7GMdWvEOKa" || r.Header.Get("X-Device-Id") == "" {
+			t.Fatal("web client identity")
+		}
+		switch r.URL.Host + r.URL.Path {
+		case "user.mypikpak.com/v1/shield/captcha/init":
+			if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
+				t.Fatal("unsigned signin captcha expected")
+			}
+			return `{"captcha_token":"captcha"}`
+		case "user.mypikpak.com/v1/auth/signin":
+			return `{"sub":"user1","access_token":"access","refresh_token":"refresh"}`
+		default:
+			t.Fatal("unexpected request", r.URL)
+			return ""
+		}
+	})
+	var saved pikpak.Session
+	d, err := Login(ctx, "me@example.test", "password", "", func(s pikpak.Session) error { saved = s; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.(*account).Identity() != "user1" || saved.Profile != "android-default" || saved.Captcha != "captcha" {
+		t.Fatalf("wrong session: %+v", saved)
+	}
+	if strings.Join(steps, ",") != "POST user.mypikpak.com/v1/shield/captcha/init,POST user.mypikpak.com/v1/auth/signin" {
+		t.Fatal(steps)
 	}
 }

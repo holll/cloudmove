@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	"github.com/holll/cloudmove/internal/drive"
-	"github.com/holll/pikpakdriver/pkg/pikpak"
+	"github.com/holll/cloudmove/internal/pikpak"
 )
 
 type account struct {
@@ -69,9 +69,6 @@ func Login(ctx context.Context, email, password, refresh string, save func(pikpa
 }
 
 func Open(s pikpak.Session, save func(pikpak.Session) error, rt ...http.RoundTripper) drive.Driver {
-	if s.CaptchaExpiresAt == 0 {
-		s.Captcha = ""
-	}
 	a := &account{id: s.UserID}
 	a.client = pikpak.NewWithTransport(s, func(next pikpak.Session) error {
 		if next.UserID != a.id || next.UserID == "" {

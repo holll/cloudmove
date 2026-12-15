@@ -86,7 +86,7 @@ mkdir -p "$HOME/CloudMoveFiles"
 
 | 网盘 | 在页面如何登录 | 注意事项 |
 | --- | --- | --- |
-| PikPak | 邮箱与密码，或仅输入 Refresh Token | 不保存账号密码。遇到交互验证停止，不循环登录。网盘 SDK 可能按协议更新会话。 |
+| PikPak | 邮箱与密码，或仅输入 Refresh Token | 不保存账号密码。使用 Piko 的第一方 Android 客户端身份和私有 `/drive/v1` API；项目方称该路线不计入 Connected Apps 的月度传输子限额，尚未用你的账号验证。旧版 Web 身份会话的刷新令牌可能失效，升级后请重新登录一次。 |
 | 115 | 点击获取二维码，使用 115 手机应用扫码确认；或输入 Cookie | 使用 Web 端会话；同一客户端登录可能影响原有登录。Cookie 至少含 UID、CID、SEID，可含 KID。 |
 | 百度网盘 | 粘贴本人在 pan.baidu.com 的 Cookie，包含 `BDUSS` 和 `STOKEN` | 无需开放平台应用。Cookie 等同会话凭据，请勿分享，过期需重新绑定。旧版百度令牌在首次启动新版时从账号库移除，保留历史别名和身份摘要；请用同一百度账号和原别名重新添加。 |
 
@@ -128,17 +128,17 @@ SDK 只向服务端提供下载 URL 和请求所需的附加信息：PikPak 和�
 | --- | --- |
 | 远程管理页打不开 | 服务只监听本机；检查 SSH 隧道和端口，浏览器使用 `127.0.0.1` |
 | 管理口令无效 | 确认 `key` 与 `serve` 使用同一用户和数据目录；在可信终端重新查看口令 |
-| PikPak 连接超时 | 在服务所在机器检查代理是否可达，再检查账号的网络连接设置。遇验证先停，不要连续重登 |
+| PikPak 连接超时 | 在服务所在机器检查代理是否可达，再检查账号的网络连接设置。遇验证失败先停，不要连续重登 |
 | 空间不足或校验失败 | 查看缓存盘可用空间和目标同名文件；空间不足时释放空间；校验失败时排除原因后点「继续」。不要手动修改任务数据库 |
 
 ## 开发和验证
 
-需要 Go 1.25 或以上。只需 CloudMove 源码，首次构建时 Go Modules 会自动拉取三个独立发布的 SDK，不需要相邻源码目录或网盘 CLI。
+需要 Go 1.25 或以上。只需 CloudMove 源码，首次构建时 Go Modules 会自动拉取两个独立发布的 SDK，不需要相邻源码目录或网盘 CLI。PikPak 驱动已内置在 `internal/pikpak`。
 
 | 网盘 | Go 包 | 固定版本 |
 | --- | --- | --- |
 | 115 | `github.com/holll/115driver/pkg/driver` | [v1.4.0](https://github.com/holll/115driver/tree/v1.4.0) |
-| PikPak | `github.com/holll/pikpakdriver/pkg/pikpak` | [v0.2.0](https://github.com/holll/pikpakdriver/tree/v0.2.0) |
+| PikPak | 内置 `internal/pikpak`（基于 `github.com/holll/pikpakdriver/pkg/pikpak` 修改） | [pikpakdriver v0.2.0](https://github.com/holll/pikpakdriver/tree/v0.2.0) · Android 身份对齐 [pikpak-kotlin `41610af`](https://github.com/NihilDigit/pikpak-kotlin/tree/41610afa5f391b500c3e85954717222cb24e8779) |
 | 百度 | `github.com/holll/baidudriver/pkg/baidu` | [v0.1.0](https://github.com/holll/baidudriver/tree/v0.1.0) |
 
 ```sh
@@ -156,7 +156,7 @@ bash scripts/install_test.sh
 
 单元与集成测试使用模拟 HTTP 和临时目录，覆盖账号校验、二维码交换、Cookie 迁移、代理隔离、传输进度、文件列表、校验、迁移恢复和拒绝覆盖等；不代表真实网盘联调通过。构建后静态资源已嵌入，修改页面后需要重新构建并重启服务。
 
-参考：[OpenList 百度网盘驱动](https://github.com/OpenListTeam/OpenList/tree/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/baidu_netdisk) · [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go/tree/1b9131817aaf8ca7dee24bc00e33ebc4c7a5cc73/baidupcs) · [115driver](https://github.com/holll/115driver) · [pikpakdriver](https://github.com/holll/pikpakdriver)。
+参考：[OpenList 百度网盘驱动](https://github.com/OpenListTeam/OpenList/tree/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/baidu_netdisk) · [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go/tree/1b9131817aaf8ca7dee24bc00e33ebc4c7a5cc73/baidupcs) · [115driver](https://github.com/holll/115driver) · [pikpakdriver](https://github.com/holll/pikpakdriver) · [Piko 的 pikpak-kotlin](https://github.com/NihilDigit/pikpak-kotlin)。
 
 许可：AGPL-3.0，见 LICENSE。
 

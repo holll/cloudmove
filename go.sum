@@ -4,6 +4,7 @@ github.com/aliyun/aliyun-oss-go-sdk v3.0.2+incompatible h1:8psS8a+wKfiLt1iVDX79F
 github.com/aliyun/aliyun-oss-go-sdk v3.0.2+incompatible/go.mod h1:T/Aws4fEfogEE9v+HPhhw+CntffsBHJ8nXQCwKr0/g8=
 github.com/andreburgaud/crypt2go v1.1.0 h1:eitZxTPY1krUsxinsng3Qvt/Ud7q/aQmmYRh8p4hyPw=
 github.com/andreburgaud/crypt2go v1.1.0/go.mod h1:4qhZPzarj1dCIRmCkpdgCklwp+hBq9yEt0zPe9Ayuhc=
+github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
@@ -20,8 +21,6 @@ github.com/holll/115driver v1.4.0 h1:7obuxG6aN9Ui7m1p8OIMpNBgGhZNzYlLFpapEy9Lic4
 github.com/holll/115driver v1.4.0/go.mod h1:ID//9DgnNcgPJHsrf/u+nS5OcKN8yz99cTL7+FWiroQ=
 github.com/holll/baidudriver v0.1.0 h1:14Si0vLps8g8XqqX3Ug2B91lbf7suHWrfcXX58X2c0M=
 github.com/holll/baidudriver v0.1.0/go.mod h1:4hgl2RqlB9fxukK2k5nK7mShYBD0J/FptSumVcFSWxc=
-github.com/holll/pikpakdriver v0.2.0 h1:4Xn34/soPLCWlwytnMscUsiFPYfjuwsOLma4fr+r5Bs=
-github.com/holll/pikpakdriver v0.2.0/go.mod h1:+TXsMCG5IBI5jJj+8XdRSq5CEWF3Ps1tk1swguSBCEo=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
 github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
 github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=

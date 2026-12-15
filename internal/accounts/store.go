@@ -24,7 +24,7 @@ import (
 	"github.com/holll/cloudmove/internal/drive"
 	"github.com/holll/cloudmove/internal/pan115"
 	"github.com/holll/cloudmove/internal/pik"
-	"github.com/holll/pikpakdriver/pkg/pikpak"
+	"github.com/holll/cloudmove/internal/pikpak"
 )
 
 // Secret creates a private random capability once. A partial or empty existing
