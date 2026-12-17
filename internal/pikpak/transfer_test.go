@@ -191,6 +191,9 @@ func TestDownloadRequest(t *testing.T) {
 					t.Fatalf("leaked %s", key)
 				}
 			}
+			if r.Header.Get("User-Agent") != androidUA {
+				t.Fatalf("CDN User-Agent = %q", r.Header.Get("User-Agent"))
+			}
 			redirect := response(302, "")
 			target := "https://second.invalid/data"
 			if r.URL.Host == "second.invalid" {
@@ -214,5 +217,77 @@ func TestDownloadRequest(t *testing.T) {
 	defer res.Body.Close()
 	if res.StatusCode != 302 || calls != 3 {
 		t.Fatal("unexpected redirect count or downgrade")
+	}
+}
+
+func TestDownloadTargetsPreferUnrestrictedLinks(t *testing.T) {
+	file := func(links string) string {
+		base := `{"id":"file","kind":"drive#file","name":"file","size":1,"web_content_link":"https://web.invalid/download?x_limited=1&s=secret"`
+		if links != "" {
+			base += "," + links
+		}
+		return base + "}"
+	}
+	cases := []struct {
+		name        string
+		detail      string
+		wantHosts   []string
+		wantLimited []bool
+	}{
+		{
+			name: "prefers unrestricted raw media",
+			detail: file(`"links":{"application/octet-stream":{"url":"https://octet.invalid/download?s=secret"}},"medias":[
+				{"media_id":"m1","is_origin":true,"category":"category_transcode","link":{"url":"https://transcode.invalid/download?s=secret"}},
+				{"media_id":"m2","is_origin":true,"category":"category_origin","link":{"url":"https://origin.invalid/download?s=secret"}}]`),
+			wantHosts:   []string{"origin.invalid", "octet.invalid", "web.invalid"},
+			wantLimited: []bool{false, false, true},
+		},
+		{
+			name:        "falls back to octet stream",
+			detail:      file(`"links":{"application/octet-stream":{"url":"https://octet.invalid/download?s=secret"}}`),
+			wantHosts:   []string{"octet.invalid", "web.invalid"},
+			wantLimited: []bool{false, true},
+		},
+		{
+			name: "puts limited raw media last",
+			detail: file(`"links":{"application/octet-stream":{"url":"https://octet.invalid/download?s=secret"}},
+				"web_content_link":"https://web.invalid/download?s=secret","medias":[
+				{"media_id":"m2","is_origin":true,"category":"category_origin","link":{"url":"https://origin.invalid/download?x_limited=1&s=secret"}}]`),
+			wantHosts:   []string{"octet.invalid", "web.invalid", "origin.invalid"},
+			wantLimited: []bool{false, false, true},
+		},
+		{
+			name: "rejects transcoded original alias",
+			detail: file(`"web_content_link":"https://web.invalid/download?x_limited=1&s=secret","links":{"application/octet-stream":{"url":"https://octet.invalid/original/file?s=secret"}},"medias":[
+				{"media_id":"m1","is_origin":false,"category":"category_transcode","link":{"url":"https://transcode.invalid/transcoded/file?s=secret"}},
+				{"media_id":"m2","is_origin":true,"category":"category_origin","link":{"url":"https://alias.invalid/transcoded/file?s=secret"}}]`),
+			wantHosts:   []string{"octet.invalid", "web.invalid"},
+			wantLimited: []bool{false, true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := stub(t, func(r *http.Request) *http.Response {
+				if r.URL.Host != "api-drive.mypikpak.com" {
+					t.Fatalf("unexpected request %s", r.URL.Host)
+				}
+				return ok(tc.detail)
+			})
+			targets, err := c.DownloadTargets(t.Context(), "id:file")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(targets) != len(tc.wantHosts) {
+				t.Fatalf("got %d targets, want %d", len(targets), len(tc.wantHosts))
+			}
+			for i, target := range targets {
+				if target.Host != tc.wantHosts[i] || target.Request.URL.Hostname() != tc.wantHosts[i] || target.Limited != tc.wantLimited[i] {
+					t.Fatalf("target %d = host %q, request host %q, limited %v; want %q, %v", i, target.Host, target.Request.URL.Hostname(), target.Limited, tc.wantHosts[i], tc.wantLimited[i])
+				}
+				if target.Label == "" {
+					t.Fatalf("target %d has no label", i)
+				}
+			}
+		})
 	}
 }

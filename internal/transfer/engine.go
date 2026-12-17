@@ -4,6 +4,7 @@ package transfer
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,23 +35,25 @@ type Task struct {
 	Done         int       `json:"done"`
 	Total        int       `json:"total"`
 	Bytes        int64     `json:"bytes"`
+	TotalBytes   *int64    `json:"totalBytes,omitempty"`
 }
 
 type Engine struct {
-	live   live
-	db     *sql.DB
-	cache  string
-	lookup func(string) (drive.Driver, error)
-	mu     sync.Mutex
-	active context.CancelFunc
-	wake   chan struct{}
-	worker bool
-	fault  error
-	notify func(string)
-	space  spacePolicy
-	now    func() time.Time
-	closed bool
-	wg     sync.WaitGroup
+	live    live
+	changes changes
+	db      *sql.DB
+	cache   string
+	lookup  func(string) (drive.Driver, error)
+	mu      sync.Mutex
+	active  context.CancelFunc
+	wake    chan struct{}
+	worker  bool
+	fault   error
+	notify  func(string)
+	space   spacePolicy
+	now     func() time.Time
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 // Keep one connection in exclusive mode: a second process must not mark the
@@ -92,11 +95,28 @@ func migrate(db *sql.DB) error {
  PRAGMA user_version=1;`)
 	case 1:
 		_, err = tx.Exec(`UPDATE tasks SET status=CASE status WHEN 'pausing' THEN 'paused' WHEN 'canceling' THEN 'canceled' ELSE 'queued' END WHERE status IN ('scanning','running','pausing','canceling')`)
+	case 2, 3:
 	default:
 		return errors.New("任务数据库版本过高，请升级 CloudMove")
 	}
 	if err != nil {
 		return err
+	}
+	if version < 2 {
+		// A planned task's completed file sizes are durable, so pre-v0.3
+		// databases can recover the total without touching the network.
+		_, err = tx.Exec(`ALTER TABLE tasks ADD COLUMN total_bytes INTEGER; PRAGMA user_version=2;`)
+		if err != nil {
+			return err
+		}
+	}
+	if version < 3 {
+		// A failed file records its reason and keeps done=0 so Resume retries
+		// just that file without touching files that already completed.
+		_, err = tx.Exec(`ALTER TABLE files ADD COLUMN error TEXT NOT NULL DEFAULT ''; PRAGMA user_version=3;`)
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -130,7 +150,12 @@ func New(dir string, lookup func(string) (drive.Driver, error), options ...Optio
 		db.Close()
 		return nil, err
 	}
+	if err = backfillTotalBytes(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	e := &Engine{db: db, cache: cache, lookup: lookup, space: policy, now: time.Now, wake: make(chan struct{}, 1)}
+	e.live.now = func() time.Time { return e.now() }
 	for _, option := range options {
 		option(e)
 	}
@@ -138,6 +163,71 @@ func New(dir string, lookup func(string) (drive.Driver, error), options ...Optio
 	e.signal()
 	e.mu.Unlock()
 	return e, nil
+}
+
+// backfillTotalBytes fills total_bytes for tasks planned before the column
+// existed. Only completed task histories are left behind; queued tasks scan
+// again and get their total from the live file list.
+func backfillTotalBytes(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id FROM tasks WHERE planned=1 AND total_bytes IS NULL`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return nil
+	}
+	totals := make(map[int64]int64, len(ids))
+	for _, id := range ids {
+		totals[id] = 0
+	}
+	rows, err = db.Query(`SELECT f.task, f.metadata FROM files f JOIN tasks t ON t.id=f.task WHERE t.planned=1 AND t.total_bytes IS NULL`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var task int64
+		var raw []byte
+		if err = rows.Scan(&task, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, ok := totals[task]; !ok {
+			continue
+		}
+		var it item
+		if err = json.Unmarshal(raw, &it); err != nil {
+			rows.Close()
+			return fmt.Errorf("回填任务总字节：%w", err)
+		}
+		if !it.File.Dir {
+			totals[task] += it.File.Size
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err = db.Exec(`UPDATE tasks SET total_bytes=? WHERE id=? AND total_bytes IS NULL`, totals[id], id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func privateDir(p string) error {
@@ -173,7 +263,28 @@ func validPath(p string) bool {
 }
 
 func (e *Engine) Tasks() ([]Task, error) {
-	rows, err := e.db.Query(`SELECT id,src,src_path,dst,dst_dir,status,current,error,done,total,bytes,delete_source,attempts,retry_at FROM tasks ORDER BY id DESC`)
+	return e.tasks(context.Background(), e.db)
+}
+
+// QueueState reads the task list and queue gate from one durable DB snapshot.
+func (e *Engine) QueueState(ctx context.Context) ([]Task, bool, error) {
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	var blocked bool
+	if err = tx.QueryRowContext(ctx, `SELECT blocked FROM queue`).Scan(&blocked); err != nil {
+		return nil, false, err
+	}
+	tasks, err := e.tasks(ctx, tx)
+	return tasks, blocked, err
+}
+
+func (e *Engine) tasks(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) ([]Task, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id,src,src_path,dst,dst_dir,status,current,error,done,total,bytes,delete_source,attempts,retry_at,total_bytes FROM tasks ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +292,13 @@ func (e *Engine) Tasks() ([]Task, error) {
 	out := []Task{}
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.ID, &t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status, &t.Current, &t.Error, &t.Done, &t.Total, &t.Bytes, &t.DeleteSource, &t.Attempts, &t.RetryAt); err != nil {
+		var totalBytes sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status, &t.Current, &t.Error, &t.Done, &t.Total, &t.Bytes, &t.DeleteSource, &t.Attempts, &t.RetryAt, &totalBytes); err != nil {
 			return nil, err
+		}
+		if totalBytes.Valid {
+			v := totalBytes.Int64
+			t.TotalBytes = &v
 		}
 		e.live.attach(&t)
 		out = append(out, t)

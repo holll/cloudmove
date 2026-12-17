@@ -86,6 +86,7 @@ type Store struct {
 	defaults routes
 	records  map[string]record
 	active   map[string]*serial
+	changed  chan struct{}
 	auth     sync.Mutex
 }
 
@@ -299,6 +300,7 @@ func (s *Store) Connect(ctx context.Context, l Login) error {
 		return errors.New("会话写入失败，请检查数据目录")
 	}
 	s.active[l.Name] = &serial{d: d}
+	s.notifyChange()
 	return nil
 }
 func (s *Store) Disconnect(name string) error {
@@ -318,11 +320,50 @@ func (s *Store) Disconnect(name string) error {
 	}
 	a.disconnected.Store(true)
 	delete(s.active, name)
+	s.notifyChange()
 	return nil
 }
+
+// Changes closes when the visible account registry changes. Watch it before
+// taking a snapshot so a racing update causes another read.
+func (s *Store) Changes() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+// notifyChange is called with mu held after persisting the account change.
+func (s *Store) notifyChange() {
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
 func (s *Store) List() []Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.list()
+}
+
+// State returns account names and removal capabilities under the same lock.
+func (s *Store) State() ([]Info, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.list()
+	removable := []string{}
+	for _, a := range list {
+		if s.active[a.Name].CanRemoveSource() {
+			removable = append(removable, a.Name)
+		}
+	}
+	return list, removable
+}
+
+func (s *Store) list() []Info {
 	out := make([]Info, 0, len(s.active))
 	for _, n := range slices.Sorted(maps.Keys(s.active)) {
 		k := s.records[n].Kind

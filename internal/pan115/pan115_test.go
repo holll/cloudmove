@@ -3,6 +3,7 @@ package pan115
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -136,5 +137,98 @@ func TestFetch(t *testing.T) {
 	d, _ := Open(exampleCookie)
 	if _, err := d.Stat(canceled, "/"); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestRenameAndDelete115(t *testing.T) {
+	ctx := t.Context()
+	name := "a"
+	sha := strings.Repeat("a", 40)
+	renamed, deleted := false, false
+	var renameFID, renameName, deleteFID string
+	mock(t, func(r *http.Request) string {
+		switch {
+		case r.URL.Host == "webapi.115.com" && r.URL.Path == "/files" && r.Method == "GET":
+			if r.URL.Query().Get("offset") != "0" {
+				t.Fatal("unexpected page", r.URL.RawQuery)
+			}
+			return fmt.Sprintf(`{"state":true,"count":1,"cid":"0","offset":0,"data":[{"fid":"23","cid":"0","n":%q,"sha":%q,"s":"9"}]}`, name, sha)
+		case r.URL.Path == "/files/batch_rename" && r.Method == "POST":
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			renameFID, renameName = r.PostForm.Get("fid"), r.PostForm.Get("files_new_name[23]")
+			renamed = true
+			name = "b"
+			return `{"state":true}`
+		case r.URL.Path == "/rb/delete" && r.Method == "POST":
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			deleteFID = r.PostForm.Get("fid[0]")
+			deleted = true
+			return `{"state":true}`
+		default:
+			t.Fatal("unexpected request", r.Method, r.URL.String())
+			return ""
+		}
+	})
+	d, err := Open(exampleCookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamer, ok := d.(drive.Renamer)
+	if !ok {
+		t.Fatal("driver is not a renamer")
+	}
+	deleter, ok := d.(drive.Deleter)
+	if !ok {
+		t.Fatal("driver is not a deleter")
+	}
+	if err = renamer.Rename(ctx, "/a", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if !renamed || renameFID != "23" || renameName != "b" {
+		t.Fatal("rename request", renameFID, renameName)
+	}
+	f, err := d.Stat(ctx, "/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = deleter.Delete(ctx, "/b", f); err != nil {
+		t.Fatal(err)
+	}
+	if !deleted || deleteFID != "23" {
+		t.Fatal("delete request", deleteFID)
+	}
+	if err = deleter.Delete(ctx, "/b", drive.File{Dir: true}); err == nil {
+		t.Fatal("deleted directory")
+	}
+	if err = renamer.Rename(ctx, "/", "x"); err == nil {
+		t.Fatal("renamed root")
+	}
+	if err = renamer.Rename(ctx, "/b", "../escape"); err == nil {
+		t.Fatal("invalid rename target accepted")
+	}
+}
+
+var _ drive.Renamer = (*account)(nil)
+var _ drive.Deleter = (*account)(nil)
+
+func TestUploadProgressPhases(t *testing.T) {
+	var phases []string
+	var bytes []int64
+	ctx := drive.WithPhase(drive.WithProgress(t.Context(), 1024, func(n int64) {
+		bytes = append(bytes, n)
+	}), func(p string) {
+		phases = append(phases, p)
+	})
+	uploadHashProgress(ctx).Hash(256)
+	uploadProgress(ctx)(128)
+	if len(phases) != 2 || phases[0] != "verifyUpload" || phases[1] != "upload" {
+		t.Fatalf("upload phases = %v, want [verifyUpload upload]", phases)
+	}
+	if len(bytes) != 2 || bytes[0] != 256 || bytes[1] != 128 {
+		t.Fatalf("upload progress = %v, want [256 128]", bytes)
 	}
 }

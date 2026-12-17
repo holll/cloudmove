@@ -8,8 +8,10 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -27,13 +29,16 @@ import (
 var pages embed.FS
 
 type server struct {
-	key, dir string
-	acc      *accounts.Store
-	engine   *transfer.Engine
-	auth     sync.Mutex
-	session  string
-	expiry   time.Time
-	qr       pairing
+	key, dir       string
+	acc            *accounts.Store
+	engine         *transfer.Engine
+	localOnly      bool
+	auth           sync.Mutex
+	session        string
+	expiry         time.Time
+	sessionChanged chan struct{}
+	shutdown       context.Context
+	qr             pairing
 	// Account removal and task submission must not race.
 	change sync.Mutex
 }
@@ -41,10 +46,22 @@ type obj map[string]any
 
 const cookieName = "cloudmove_session"
 
-func New(key, dir string, store *accounts.Store, engine *transfer.Engine) http.Handler {
-	s := &server{key: key, dir: dir, acc: store, engine: engine}
+// Option configures the management server.
+type Option func(*server)
+
+// WithShutdown ends active event streams before http.Server.Shutdown waits
+// for handlers, without canceling regular requests in flight.
+func WithShutdown(ctx context.Context) Option { return func(s *server) { s.shutdown = ctx } }
+
+func New(key, dir string, store *accounts.Store, engine *transfer.Engine, localOnly bool, options ...Option) http.Handler {
+	s := &server{key: key, dir: dir, acc: store, engine: engine, localOnly: localOnly, sessionChanged: make(chan struct{})}
+	for _, option := range options {
+		option(s)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/", s.api)
+	mux.HandleFunc("GET /api/events", s.events)
+	mux.HandleFunc("GET /login", s.loginPage)
 	assets, _ := fs.Sub(pages, "static")
 	mux.Handle("GET /", http.FileServerFS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,16 +69,78 @@ func New(key, dir string, store *accounts.Store, engine *transfer.Engine) http.H
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		host, _, err := net.SplitHostPort(r.Host)
-		if err != nil {
-			host = r.Host
-		}
-		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		if s.localOnly && !loopbackHost(r.Host) {
 			http.Error(w, "仅允许本机访问", 403)
+			return
+		}
+		// Authenticate before routing. The only public endpoints are the login
+		// page, its assets, and the login submission itself.
+		authed := s.authenticated(r)
+		if !authed && !publicLoginRequest(r) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				fail(w, 401, "请先登录 CloudMove")
+				return
+			}
+			if wantsDocument(r) {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
+			http.Error(w, "请先登录 CloudMove", http.StatusUnauthorized)
+			return
+		}
+		if authed && r.URL.Path == "/login" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(host, "[]")
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func publicLoginRequest(r *http.Request) bool {
+	if r.URL.Path == "/api/login" {
+		return r.Method == http.MethodPost
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch r.URL.Path {
+	case "/login", "/login.js", "/style.css":
+		return true
+	}
+	return false
+}
+
+func wantsDocument(r *http.Request) bool {
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		return true
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+func (s *server) loginPage(w http.ResponseWriter, r *http.Request) {
+	data, err := pages.ReadFile("static/login.html")
+	if err != nil {
+		log.Printf("读取登录页失败：%v", err)
+		http.Error(w, "登录页不可用", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(data)
 }
 func respond(w http.ResponseWriter, status int, x any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -84,9 +163,20 @@ func (s *server) authorized(token string) bool {
 	defer s.auth.Unlock()
 	return same(s.session, token) && time.Now().Before(s.expiry)
 }
+func (s *server) sessionCookie(r *http.Request) (string, bool) {
+	for _, c := range r.Cookies() {
+		if c.Name == cookieName && s.authorized(c.Value) {
+			return c.Value, true
+		}
+	}
+	return "", false
+}
+func (s *server) authenticated(r *http.Request) bool {
+	_, ok := s.sessionCookie(r)
+	return ok
+}
 func (s *server) sign(w http.ResponseWriter, in bool) {
 	s.auth.Lock()
-	defer s.auth.Unlock()
 	age := -1
 	s.session = ""
 	if in {
@@ -94,7 +184,14 @@ func (s *server) sign(w http.ResponseWriter, in bool) {
 		s.session = rand.Text()
 		s.expiry = time.Now().Add(12 * time.Hour)
 	}
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.session, Path: "/api/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: age})
+	token := s.session
+	close(s.sessionChanged)
+	s.sessionChanged = make(chan struct{})
+	s.auth.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: age})
+	// Remove the cookie used by older builds under /api/ so it cannot shadow
+	// the path-wide session cookie on API requests.
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/api/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	respond(w, 200, obj{})
 }
 func (s *server) api(w http.ResponseWriter, r *http.Request) {
@@ -116,8 +213,8 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		s.sign(w, true)
 		return
 	}
-	ck, err := r.Cookie(cookieName)
-	if err != nil || !s.authorized(ck.Value) {
+	token, ok := s.sessionCookie(r)
+	if !ok {
 		fail(w, 401, "请先登录 CloudMove")
 		return
 	}
@@ -127,8 +224,9 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	result, err := s.route(r.WithContext(ctx), ck.Value)
+	result, err := s.route(r.WithContext(ctx), token)
 	if err != nil {
+		log.Printf("API %s %s 失败：%v", r.Method, r.URL.Path, err)
 		fail(w, 400, err.Error())
 		return
 	}
@@ -137,29 +235,45 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 func valid(p string) bool {
 	return strings.HasPrefix(p, "/") && path.Clean(p) == p && !strings.ContainsAny(p, "\x00\r\n\\")
 }
+func validEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00\r\n")
+}
+func canRename(d drive.Driver) bool {
+	c, ok := d.(interface{ CanRename() bool })
+	return ok && c.CanRename()
+}
+func canDelete(d drive.Driver) bool {
+	c, ok := d.(interface{ CanDelete() bool })
+	return ok && c.CanDelete()
+}
+
+// guardFileMutation blocks renames and deletions while a transfer using the
+// account is actively running. Queued tasks will detect source changes later.
+func (s *server) guardFileMutation(name string) error {
+	if s.engine == nil {
+		return nil
+	}
+	tasks, err := s.engine.Tasks()
+	if err != nil {
+		log.Printf("读取任务状态失败：%v", err)
+		return errors.New("无法判断任务状态")
+	}
+	for _, t := range tasks {
+		if t.Src != name && t.Dst != name {
+			continue
+		}
+		switch t.Status {
+		case "running", "scanning", "pausing", "canceling":
+			return errors.New("该网盘正在迁移文件，请先暂停相关任务，再重命名或删除文件")
+		}
+	}
+	return nil
+}
 func (s *server) route(r *http.Request, session string) (any, error) {
 	ctx := r.Context()
 	switch r.URL.Path {
 	case "/api/state":
-		tasks, err := s.engine.Tasks()
-		if err != nil {
-			return nil, errors.New("无法读取任务记录")
-		}
-		if tasks == nil {
-			tasks = []transfer.Task{}
-		}
-		blocked, err := s.engine.AuthPaused()
-		if err != nil {
-			return nil, errors.New("无法读取队列状态")
-		}
-		list := s.acc.List()
-		removable := []string{}
-		for _, a := range list {
-			if d, err := s.acc.Lookup(a.Name); err == nil && transfer.CanRemove(d) {
-				removable = append(removable, a.Name)
-			}
-		}
-		return obj{"accounts": list, "authPaused": blocked, "removable": removable, "network": s.acc.Network(), "tasks": tasks, "freeBytes": freeBytes(s.dir)}, nil
+		return s.state(ctx)
 	case "/api/connect":
 		q, err := decode[accounts.Login](r)
 		if err != nil {
@@ -225,12 +339,113 @@ func (s *server) route(r *http.Request, session string) (any, error) {
 		}
 		files, err := d.List(ctx, q.Path)
 		if err != nil {
+			log.Printf("读取目录失败（账号 %s，路径 %q）：%v", q.Name, q.Path, err)
 			return nil, errors.New("无法读取目录，请检查会话、代理和目录路径")
 		}
+		drive.SortByName(files)
 		if files == nil {
 			files = []drive.File{}
 		}
-		return obj{"files": files}, nil
+		caps := obj{"rename": canRename(d), "delete": canDelete(d)}
+		return obj{"files": files, "capabilities": caps}, nil
+	case "/api/mkdir":
+		q, err := decode[struct{ Name, Path, Folder string }](r)
+		if err != nil || !valid(q.Path) {
+			return nil, errors.New("请使用 / 开头的有效目录路径")
+		}
+		folder := strings.TrimSpace(q.Folder)
+		if !validEntryName(folder) {
+			return nil, errors.New("请填写单个文件夹名称，不能包含路径分隔符")
+		}
+		target := path.Join(q.Path, folder)
+		if target == q.Path {
+			return nil, errors.New("请填写新的文件夹名称")
+		}
+		d, err := s.acc.Lookup(q.Name)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = d.Stat(ctx, target); err == nil {
+			return nil, errors.New("同名文件或文件夹已存在")
+		} else if !errors.Is(err, drive.ErrNotFound) {
+			return nil, fmt.Errorf("无法确认目录是否可用：%w", err)
+		}
+		if err = d.Mkdir(ctx, target); err != nil {
+			return nil, err
+		}
+		return obj{"path": target}, nil
+	case "/api/rename":
+		q, err := decode[struct{ Name, Path, NewName string }](r)
+		if err != nil || !valid(q.Path) || q.Path == "/" {
+			return nil, errors.New("请选择要重命名的单个文件或文件夹")
+		}
+		newName := strings.TrimSpace(q.NewName)
+		if !validEntryName(newName) {
+			return nil, errors.New("请填写新的名称，不能包含路径分隔符")
+		}
+		target := path.Join(path.Dir(q.Path), newName)
+		if target == q.Path {
+			return nil, errors.New("名称没有变化")
+		}
+		d, err := s.acc.Lookup(q.Name)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.guardFileMutation(q.Name); err != nil {
+			return nil, err
+		}
+		if _, err = d.Stat(ctx, target); err == nil {
+			return nil, errors.New("同名文件或文件夹已存在")
+		} else if !errors.Is(err, drive.ErrNotFound) {
+			return nil, fmt.Errorf("无法确认目标名称是否可用：%w", err)
+		}
+		rn, ok := d.(drive.Renamer)
+		if !ok {
+			return nil, drive.ErrRenameUnsupported
+		}
+		if err = rn.Rename(ctx, q.Path, newName); err != nil {
+			return nil, err
+		}
+		return obj{"path": target}, nil
+	case "/api/delete-file":
+		q, err := decode[struct {
+			Name, Path string
+			ExpectedID string `json:"expectedID"`
+		}](r)
+		if err != nil || !valid(q.Path) || q.Path == "/" {
+			return nil, errors.New("请选择要删除的单个文件")
+		}
+		if strings.TrimSpace(q.ExpectedID) == "" || strings.TrimSpace(q.ExpectedID) == "0" {
+			return nil, errors.New("缺少待删除文件的 ID，请刷新目录后重新确认要删除的文件")
+		}
+		d, err := s.acc.Lookup(q.Name)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.guardFileMutation(q.Name); err != nil {
+			return nil, err
+		}
+		f, err := d.Stat(ctx, q.Path)
+		if err != nil {
+			if errors.Is(err, drive.ErrNotFound) {
+				return nil, errors.New("文件已不存在或目录已变化，请刷新目录后重新确认要删除的文件")
+			}
+			return nil, err
+		}
+		if f.Dir {
+			return nil, errors.New("仅支持删除单个文件，不删除文件夹")
+		}
+		if f.ID != q.ExpectedID {
+			return nil, errors.New("当前文件与列表中的对象不一致，请刷新目录后重新确认要删除的文件")
+		}
+		del, ok := d.(drive.Deleter)
+		if !ok {
+			return nil, drive.ErrDeleteUnsupported
+		}
+		if err = del.Delete(ctx, q.Path, f); err != nil {
+			return nil, err
+		}
+		return obj{}, nil
 	case "/api/start":
 		q, err := decode[struct {
 			Src, SrcPath, Dst, DstDir, ConfirmSource string

@@ -16,7 +16,111 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
 
-func (c *Client) Original(ctx context.Context, p string) (File, error) {
+type downloadCandidate struct {
+	label, url string
+	limited    bool
+}
+
+func (f File) downloadCandidates() []downloadCandidate {
+	rawURL := ""
+	if m, ok := f.rawOriginalMedia(); ok {
+		rawURL = m.Link.URL
+	}
+	var entries []downloadCandidate
+	seen := map[string]bool{}
+	add := func(label, raw string, allowLimited bool) {
+		u, limited, ok := validDownloadURL(raw)
+		if !ok || (limited && !allowLimited) || seen[u] {
+			return
+		}
+		seen[u] = true
+		entries = append(entries, downloadCandidate{label: label, url: u, limited: limited})
+	}
+	// PikPak can return several signed links for the same object. Prefer an
+	// unrestricted original link and the raw octet-stream link over the legacy
+	// web_content_link, then fall back to rate-limited links from a fresh detail.
+	add("原始媒体链接", rawURL, false)
+	add("原始文件直链", f.Links["application/octet-stream"].URL, true)
+	add("网页文件直链", f.Link, true)
+	add("原始媒体链接", rawURL, true)
+	ordered := make([]downloadCandidate, 0, len(entries))
+	for _, candidate := range entries {
+		if !candidate.limited {
+			ordered = append(ordered, candidate)
+		}
+	}
+	for _, candidate := range entries {
+		if candidate.limited {
+			ordered = append(ordered, candidate)
+		}
+	}
+	return ordered
+}
+
+func validDownloadURL(raw string) (string, bool, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return "", false, false
+	}
+	for _, value := range u.Query()["x_limited"] {
+		if value == "1" || value == "101" {
+			return raw, true, true
+		}
+	}
+	return raw, false, true
+}
+
+func (f File) rawOriginalMedia() (MediaVariant, bool) {
+	for _, media := range f.Medias {
+		if f.isRawOriginalMedia(media) {
+			return media, true
+		}
+	}
+	return MediaVariant{}, false
+}
+
+func (f File) isRawOriginalMedia(media MediaVariant) bool {
+	if !media.IsOrigin || strings.TrimSpace(media.Link.URL) == "" || strings.Contains(strings.ToLower(media.Category), "transcode") {
+		return false
+	}
+	originPath := downloadObjectPath(media.Link.URL)
+	if originPath != "" && originPath != downloadObjectPath(f.Links["application/octet-stream"].URL) {
+		for _, other := range f.Medias {
+			if !other.IsOrigin && downloadObjectPath(other.Link.URL) == originPath {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func downloadObjectPath(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.Trim(u.Path, "/")
+	if trimmed == "" || strings.EqualFold(trimmed, "download") {
+		return ""
+	}
+	return u.Path
+}
+
+// DownloadTarget is one selected signed URL candidate for a file. URLs are
+// sensitive: log only Label/Host, never Request.URL or client.Do errors.
+type DownloadTarget struct {
+	Label   string
+	Host    string
+	Limited bool
+	Request *http.Request
+	Client  *http.Client
+}
+
+func (c *Client) downloadFile(ctx context.Context, p string) (File, error) {
 	f, err := c.Resolve(ctx, p)
 	if err != nil {
 		return File{}, err
@@ -24,28 +128,65 @@ func (c *Client) Original(ctx context.Context, p string) (File, error) {
 	if f.IsDir() {
 		return File{}, errors.New("请选择单个文件")
 	}
-	if f.Link == "" {
+	if len(f.downloadCandidates()) == 0 {
 		f, err = c.Detail(ctx, f.ID)
 		if err != nil {
 			return File{}, err
 		}
 	}
-	u, err := url.Parse(f.Link)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+	if len(f.downloadCandidates()) == 0 {
 		return File{}, errors.New("没有可用的 HTTPS 原文件直链")
 	}
 	return f, nil
+}
+
+func (c *Client) Original(ctx context.Context, p string) (File, error) {
+	f, err := c.downloadFile(ctx, p)
+	if err != nil {
+		return File{}, err
+	}
+	f.Link = f.downloadCandidates()[0].url
+	return f, nil
+}
+
+// DownloadTargets resolves fresh signed URLs in preference order without
+// fetching their contents. Callers can rotate targets after failed rounds.
+func (c *Client) DownloadTargets(ctx context.Context, p string) ([]DownloadTarget, error) {
+	f, err := c.downloadFile(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	candidates := f.downloadCandidates()
+	targets := make([]DownloadTarget, 0, len(candidates))
+	for _, candidate := range candidates {
+		req, client, err := c.cdnRequest(ctx, candidate.url)
+		if err != nil {
+			continue
+		}
+		u, err := url.Parse(candidate.url)
+		if err != nil {
+			continue
+		}
+		targets = append(targets, DownloadTarget{
+			Label: candidate.label, Host: u.Hostname(), Limited: candidate.limited,
+			Request: req, Client: client,
+		})
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("没有可用的 HTTPS 原文件直链")
+	}
+	return targets, nil
 }
 
 // DownloadRequest resolves a fresh signed URL without fetching its contents.
 // Use the returned client to preserve proxy and redirect policy. The URL is
 // sensitive: do not log it or errors from client.Do, or persist it in jobs.
 func (c *Client) DownloadRequest(ctx context.Context, p string) (*http.Request, *http.Client, error) {
-	f, err := c.Original(ctx, p)
+	targets, err := c.DownloadTargets(ctx, p)
 	if err != nil {
 		return nil, nil, err
 	}
-	return c.cdnRequest(ctx, f.Link)
+	return targets[0].Request, targets[0].Client, nil
 }
 func (c *Client) cdnRequest(ctx context.Context, link string) (*http.Request, *http.Client, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
@@ -53,6 +194,7 @@ func (c *Client) cdnRequest(ctx context.Context, link string) (*http.Request, *h
 		return nil, nil, errors.New("直链无效")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", androidUA)
 	// Do not forward API credentials to the CDN or echo signed URLs on errors.
 	cdn := &http.Client{Transport: c.http.Transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) > 5 || r.URL.Scheme != "https" || r.URL.User != nil {

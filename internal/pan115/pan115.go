@@ -80,10 +80,27 @@ func Login(ctx context.Context, cookie string, rt ...http.RoundTripper) (drive.D
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
+// 115 hashes the whole file before deciding whether it can rapid-upload it.
+// Report that scan as its own phase, then return to plain upload progress once
+// the SDK starts sending bytes.
+func uploadProgress(ctx context.Context) func(int64) {
+	return func(n int64) {
+		drive.SetPhase(ctx, "upload")
+		drive.Report(ctx, n)
+	}
+}
+
+func uploadHashProgress(ctx context.Context) *sdk.UploadMultipartProgressCallbacks {
+	return &sdk.UploadMultipartProgressCallbacks{Hash: func(n int64) {
+		drive.SetPhase(ctx, "verifyUpload")
+		drive.Report(ctx, n)
+	}}
+}
+
 // The SDK stores mutable request state. Use a client per operation and share
 // only net/http's transport. Limit the SDK's range-verification loop.
 func (a *account) client(ctx context.Context) *sdk.Pan115Client {
-	c := sdk.New(sdk.WithClient(&http.Client{Transport: a.rt, Timeout: 45 * time.Second, CheckRedirect: noRedirect}), sdk.UA(sdk.UA115Browser), sdk.WithUpload(ctx, func(n int64) { drive.Report(ctx, n) })).ImportCredential(&a.cr)
+	c := sdk.New(sdk.WithClient(&http.Client{Transport: a.rt, Timeout: 45 * time.Second, CheckRedirect: noRedirect}), sdk.UA(sdk.UA115Browser), sdk.WithUpload(ctx, uploadProgress(ctx))).ImportCredential(&a.cr)
 	// CheckErr in the SDK can return only the server's free-form error
 	// text. Classify structured failures before it discards status and errno.
 	c.Client.OnAfterResponse(func(_ *resty.Client, r *resty.Response) error {
@@ -289,7 +306,7 @@ func (a *account) Upload(ctx context.Context, local, dir string) error {
 	}
 	defer f.Close()
 	// The SDK consumes *os.File synchronously; never release the cache while it is uploading.
-	if err := c.RapidUploadOrByMultipart(dest.ID, st.Name(), st.Size(), f, sdk.UploadMultipartWithThreadsNum(1)); err != nil {
+	if err := c.RapidUploadOrByMultipartWithCallbacks(dest.ID, st.Name(), st.Size(), f, uploadHashProgress(ctx), sdk.UploadMultipartWithThreadsNum(1)); err != nil {
 		return failure(ctx, "上传", err)
 	}
 	return ctx.Err()
@@ -336,6 +353,45 @@ func fetch(ctx context.Context, info *sdk.DownloadInfo, local string, rt http.Ro
 		req.AddCookie(cookie)
 	}
 	return drive.Fetch(ctx, req, &http.Client{Transport: rt, CheckRedirect: noRedirect, Timeout: 24 * time.Hour}, local)
+}
+
+func (a *account) Rename(ctx context.Context, p, name string) error {
+	if p == "/" || !validName(name) {
+		return errors.New("115 路径或名称无效")
+	}
+	c := a.client(ctx)
+	item, err := resolve(ctx, c, p, false)
+	if err != nil {
+		return err
+	}
+	if item.Name == name {
+		return ctx.Err()
+	}
+	if err = c.Rename(item.ID, name); err != nil {
+		return failure(ctx, "重命名", err)
+	}
+	return ctx.Err()
+}
+
+func (a *account) Delete(ctx context.Context, p string, expected drive.File) error {
+	if p == "/" || expected.Dir {
+		return errors.New("仅支持删除单个文件，不删除文件夹")
+	}
+	c := a.client(ctx)
+	current, err := resolve(ctx, c, p, false)
+	if err != nil {
+		return err
+	}
+	if current.Dir || !drive.SameSource(p, expected, current.File, "sha1") {
+		return drive.ErrSourceChanged
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = c.Delete(current.ID); err != nil {
+		return failure(ctx, "删除文件", err)
+	}
+	return ctx.Err()
 }
 
 func (*account) CanRemoveSource() bool { return true }

@@ -70,6 +70,7 @@ func digest(ctx context.Context, p string, size int64) (map[string]string, error
 		block *= 2
 	}
 	buf := make([]byte, min(size, block))
+	var done int64
 	for left := size; left > 0; {
 		if err = ctx.Err(); err != nil {
 			return nil, err
@@ -83,6 +84,8 @@ func digest(ctx context.Context, p string, size int64) (map[string]string, error
 		h := sha1.Sum(chunk)
 		gcid.Write(h[:])
 		left -= int64(len(chunk))
+		done += int64(len(chunk))
+		drive.Report(ctx, done)
 	}
 	return map[string]string{"sha1": hex.EncodeToString(sha.Sum(nil)), "gcid": hex.EncodeToString(gcid.Sum(nil)), "md5": hex.EncodeToString(md.Sum(nil))}, nil
 }

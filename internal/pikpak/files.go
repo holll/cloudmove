@@ -13,16 +13,32 @@ import (
 const folder = "drive#folder"
 const files = drive + "/files"
 
+type DownloadLink struct {
+	URL    string `json:"url"`
+	Token  string `json:"token"`
+	Expire string `json:"expire"`
+}
+
+type MediaVariant struct {
+	MediaID   string       `json:"media_id"`
+	MediaName string       `json:"media_name"`
+	IsOrigin  bool         `json:"is_origin"`
+	Category  string       `json:"category"`
+	Link      DownloadLink `json:"link"`
+}
+
 type File struct {
-	ID       string      `json:"id"`
-	Parent   string      `json:"parent_id"`
-	Name     string      `json:"name"`
-	Kind     string      `json:"kind"`
-	Size     json.Number `json:"size"`
-	Hash     string      `json:"hash"`
-	Modified string      `json:"modified_time"`
-	Created  string      `json:"created_time"`
-	Link     string      `json:"web_content_link"`
+	ID       string                  `json:"id"`
+	Parent   string                  `json:"parent_id"`
+	Name     string                  `json:"name"`
+	Kind     string                  `json:"kind"`
+	Size     json.Number             `json:"size"`
+	Hash     string                  `json:"hash"`
+	Modified string                  `json:"modified_time"`
+	Created  string                  `json:"created_time"`
+	Link     string                  `json:"web_content_link"`
+	Links    map[string]DownloadLink `json:"links"`
+	Medias   []MediaVariant          `json:"medias"`
 }
 
 func (f File) IsDir() bool  { return f.Kind == folder }
@@ -100,6 +116,24 @@ func (c *Client) children(ctx context.Context, id string, visit func(File) bool)
 		}
 		return p.Next, nil
 	})
+}
+
+// ForEachChild visits every direct child of id in API order, reading each page
+// once from its continuation token. Returning an error from visit stops the
+// traversal and is returned unchanged; no later page is requested.
+func (c *Client) ForEachChild(ctx context.Context, id string, visit func(File) error) error {
+	var visitErr error
+	err := c.children(ctx, id, func(f File) bool {
+		if err := visit(f); err != nil {
+			visitErr = err
+			return false
+		}
+		return true
+	})
+	if visitErr != nil {
+		return visitErr
+	}
+	return err
 }
 func (c *Client) List(ctx context.Context, id string, offset, limit int) ([]File, bool, error) {
 	if offset < 0 || limit < 1 || limit > 500 {

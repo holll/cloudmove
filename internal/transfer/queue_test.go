@@ -183,7 +183,7 @@ func TestDiskSaveReserveAndAutomaticRecovery(t *testing.T) {
 		}
 		return dst, nil
 	}, func(e *Engine) {
-		e.space = spacePolicy{100, 200, 10 * time.Millisecond, func(string) (uint64, error) { return free.Load(), nil }}
+		e.space = spacePolicy{100, 200, 10 * time.Millisecond, func(string) (uint64, uint64, error) { return free.Load(), 1 << 40, nil }}
 	})
 	if err != nil {
 		t.Fatal(err)

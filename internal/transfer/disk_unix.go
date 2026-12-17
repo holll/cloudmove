@@ -4,10 +4,10 @@ package transfer
 
 import "syscall"
 
-func diskFree(dir string) (uint64, error) {
+func diskUsage(dir string) (free, total uint64, err error) {
 	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err != nil {
-		return 0, err
+	if err = syscall.Statfs(dir, &stat); err != nil {
+		return 0, 0, err
 	}
-	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
+	return uint64(stat.Bavail) * uint64(stat.Bsize), uint64(stat.Blocks) * uint64(stat.Bsize), nil
 }

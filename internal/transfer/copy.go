@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,6 +41,7 @@ func (e *Engine) scan(ctx context.Context, src drive.Driver, t Task) error {
 		}
 	}
 	total := 0
+	var totalBytes int64
 	var walk func(string, string, drive.File, int) error
 	walk = func(remote, rel string, f drive.File, depth int) error {
 		if err := ctx.Err(); err != nil {
@@ -57,12 +59,14 @@ func (e *Engine) scan(ctx context.Context, src drive.Driver, t Task) error {
 		}
 		if !f.Dir {
 			total++
+			totalBytes += f.Size
 			return nil
 		}
 		entries, err := src.List(ctx, remote)
 		if err != nil {
 			return err
 		}
+		drive.SortByName(entries)
 		seen := map[string]bool{}
 		for _, child := range entries {
 			if !validName(child.Name) || seen[child.Name] {
@@ -78,7 +82,11 @@ func (e *Engine) scan(ctx context.Context, src drive.Driver, t Task) error {
 	if err = walk(t.SrcPath, start, root, 0); err != nil {
 		return err
 	}
-	_, err = e.db.Exec(`UPDATE tasks SET status='running',total=?,planned=1 WHERE id=? AND status='scanning'`, total, t.ID)
+	_, err = e.db.Exec(`UPDATE tasks SET status='running',total=?,total_bytes=?,planned=1 WHERE id=? AND status='scanning'`, total, totalBytes, t.ID)
+	if err == nil {
+		e.changes.notify()
+		log.Printf("任务 #%d 扫描完成：%d 个文件，共 %d 字节", t.ID, total, totalBytes)
+	}
 	return err
 }
 
@@ -89,6 +97,13 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 	if err := ensureDir(ctx, dst, t.DstDir); err != nil {
 		return err
 	}
+	if _, err := e.db.Exec(`UPDATE files SET error='' WHERE task=? AND error<>''`, t.ID); err != nil {
+		return err
+	}
+	failed := 0
+	retryable := true
+	var firstErr error
+	var firstRemote string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -97,9 +112,15 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 		var rel string
 		var raw []byte
 		var removing bool
-		err := e.db.QueryRow(`SELECT id,rel,metadata,removing FROM files WHERE task=? AND done=0 ORDER BY id LIMIT 1`, t.ID).Scan(&id, &rel, &raw, &removing)
+		err := e.db.QueryRow(`SELECT id,rel,metadata,removing FROM files WHERE task=? AND done=0 AND error='' ORDER BY id LIMIT 1`, t.ID).Scan(&id, &rel, &raw, &removing)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			if failed == 0 {
+				return nil
+			}
+			if retryable {
+				return fmt.Errorf("%d 个文件失败（已跳过），继续处理其余文件；首个失败文件 %q：%w", failed, firstRemote, firstErr)
+			}
+			return fmt.Errorf("%d 个文件失败（已跳过），继续处理其余文件；首个失败文件 %q：%v", failed, firstRemote, firstErr)
 		}
 		if err != nil {
 			return err
@@ -114,21 +135,28 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 		if _, err = e.db.Exec(`UPDATE tasks SET current=? WHERE id=?`, it.Remote, t.ID); err != nil {
 			return err
 		}
+		e.changes.notify()
 		target := path.Join(t.DstDir, rel)
 		var n int
 		var size int64
 		if it.File.Dir {
 			if rel != "" {
-				err = ensureDir(ctx, dst, target)
+				if err = ensureDir(ctx, dst, target); err != nil {
+					return err
+				}
 			}
+			if err = e.markDone(t.ID, id, 0, 0); err != nil {
+				return err
+			}
+			continue
+		}
+		if !validName(it.File.Name) || path.Base(it.Remote) != it.File.Name || path.Base(target) != it.File.Name || (it.Remote != t.SrcPath && it.Remote != path.Join(t.SrcPath, rel)) {
+			err = errors.New("清单文件路径不匹配")
+		} else if t.Src == t.Dst && it.Remote == target {
+			err = errors.New("源与目标相同")
 		} else {
-			if !validName(it.File.Name) || path.Base(it.Remote) != it.File.Name || path.Base(target) != it.File.Name || (it.Remote != t.SrcPath && it.Remote != path.Join(t.SrcPath, rel)) {
-				return errors.New("清单文件路径不匹配")
-			}
-			if t.Src == t.Dst && it.Remote == target {
-				return errors.New("源与目标相同")
-			}
 			n, size = 1, it.File.Size
+			log.Printf("任务 #%d 文件 %q → %q（%d 字节）", t.ID, it.Remote, target, size)
 			if removing {
 				err = e.reconcile(ctx, src, dst, it, target, t.ID, id)
 			} else {
@@ -137,7 +165,33 @@ func (e *Engine) copyFiles(ctx context.Context, src, dst drive.Driver, t Task) e
 			e.live.clear()
 		}
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Authentication and disk-space failures affect every file, so
+			// they still pause or stop the queue through finish(). Everything
+			// else is isolated to this file and the loop continues.
+			if errors.Is(err, drive.ErrAuth) {
+				return err
+			}
+			var space *spaceError
+			if errors.As(err, &space) {
+				return err
+			}
+			failed++
+			if firstErr == nil {
+				firstErr = err
+				firstRemote = it.Remote
+			}
+			if !(errors.Is(err, drive.ErrTemporary) || errors.Is(err, context.DeadlineExceeded)) {
+				retryable = false
+			}
+			if _, dbErr := e.db.Exec(`UPDATE files SET error=? WHERE id=?`, err.Error(), id); dbErr != nil {
+				return dbErr
+			}
+			log.Printf("任务 #%d 文件 %q 失败（已跳过，继续处理后续文件）：%v", t.ID, it.Remote, err)
+			e.changes.notify()
+			continue
 		}
 		if err = e.markDone(t.ID, id, n, size); err != nil {
 			return err
@@ -165,13 +219,17 @@ func (e *Engine) markDone(task, id int64, n int, size int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE files SET done=1 WHERE id=?`, id); err != nil {
+	if _, err = tx.Exec(`UPDATE files SET done=1,error='' WHERE id=?`, id); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE tasks SET attempts=0,done=done+?,bytes=bytes+? WHERE id=?`, n, size, task); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	e.changes.notify()
+	return nil
 }
 
 func (e *Engine) copyOne(ctx context.Context, src, dst drive.Driver, it item, target string, task, id int64, remove bool) error {
@@ -284,19 +342,44 @@ func (e *Engine) stage(ctx context.Context, src drive.Driver, remote, local stri
 		if strings.EqualFold(tmp, local) {
 			tmp = filepath.Join(dir, ".other.part")
 		}
-		if err = os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		var download func(context.Context) error
+		resumable := false
+		if r, ok := src.(drive.ResumableDownloader); ok && r.CanResumeDownload() {
+			resumable = true
+			download = func(c context.Context) error { return r.DownloadResume(c, remote, tmp) }
+		} else {
+			if err = os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			download = func(c context.Context) error { return src.Download(c, remote, tmp) }
 		}
-		defer os.Remove(tmp)
-		if err = e.space.write(phase("download"), dir, f.Size, false, func(c context.Context) error { return src.Download(c, remote, tmp) }); err != nil {
+		existing := int64(0)
+		if resumable {
+			if st, statErr := os.Lstat(tmp); statErr == nil {
+				if !st.Mode().IsRegular() {
+					return nil, errors.New("下载部分文件不是普通文件")
+				}
+				existing = st.Size()
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return nil, statErr
+			}
+		}
+		if err = e.space.writeWithExisting(phase("download"), dir, f.Size, existing, false, download); err != nil {
+			if !resumable {
+				_ = os.Remove(tmp)
+			}
 			return nil, fmt.Errorf("下载：%w", err)
 		}
 		phase("verifySource")
 		sums, err := digest(ctx, tmp, f.Size)
 		if err != nil {
+			if ctx.Err() == nil {
+				_ = os.Remove(tmp)
+			}
 			return nil, err
 		}
 		if !matches(f, sums) {
+			_ = os.Remove(tmp)
 			return nil, errors.New("源摘要与下载文件不一致")
 		}
 		if err = os.Rename(tmp, local); err != nil {

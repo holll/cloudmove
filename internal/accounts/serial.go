@@ -60,6 +60,50 @@ func (a *serial) RemoveSource(ctx context.Context, p string, expected drive.File
 	})
 }
 
+func (a *serial) CanRename() bool {
+	_, ok := a.d.(drive.Renamer)
+	return ok && !a.disconnected.Load()
+}
+func (a *serial) Rename(ctx context.Context, p, newName string) error {
+	return a.run(ctx, func(d drive.Driver) error {
+		r, ok := d.(drive.Renamer)
+		if !ok {
+			return drive.ErrRenameUnsupported
+		}
+		return r.Rename(ctx, p, newName)
+	})
+}
+
+func (a *serial) CanDelete() bool {
+	_, ok := a.d.(drive.Deleter)
+	return ok && !a.disconnected.Load()
+}
+func (a *serial) Delete(ctx context.Context, p string, expected drive.File) error {
+	return a.run(ctx, func(d drive.Driver) error {
+		r, ok := d.(drive.Deleter)
+		if !ok {
+			return drive.ErrDeleteUnsupported
+		}
+		return r.Delete(ctx, p, expected)
+	})
+}
+
+func (a *serial) CanResumeDownload() bool {
+	// This is a local capability check: a disconnected account still supports
+	// resume, so a failed auth attempt keeps the already-downloaded prefix.
+	r, ok := a.d.(drive.ResumableDownloader)
+	return ok && r.CanResumeDownload()
+}
+func (a *serial) DownloadResume(c context.Context, r, l string) error {
+	return a.run(c, func(d drive.Driver) error {
+		resume, ok := d.(drive.ResumableDownloader)
+		if !ok || !resume.CanResumeDownload() {
+			return fmt.Errorf("该网盘不支持断点续传")
+		}
+		return resume.DownloadResume(c, r, l)
+	})
+}
+
 func (a *serial) LocalRoot() string {
 	if d, ok := a.d.(interface{ LocalRoot() string }); ok && !a.disconnected.Load() {
 		return d.LocalRoot()

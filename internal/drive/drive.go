@@ -4,6 +4,7 @@ package drive
 import (
 	"context"
 	"errors"
+	"sort"
 )
 
 var (
@@ -12,6 +13,8 @@ var (
 	ErrTemporary         = errors.New("网盘网络或服务暂时不可用")
 	ErrRemoveUnsupported = errors.New("此网盘不支持安全回收源文件")
 	ErrSourceChanged     = errors.New("源文件身份或摘要已变化，未回收")
+	ErrRenameUnsupported = errors.New("此网盘不支持重命名")
+	ErrDeleteUnsupported = errors.New("此网盘不支持删除文件")
 )
 
 // Remover is optional. A caller must verify the destination before invoking
@@ -19,6 +22,31 @@ var (
 type Remover interface {
 	CanRemoveSource() bool
 	RemoveSource(context.Context, string, File) error
+}
+
+// Renamer and Deleter are optional management capabilities. Paths are absolute
+// POSIX paths. Delete must verify the exact File identity; remote providers
+// should move the item to their recycle bin, while a local drive deletes it.
+type Renamer interface {
+	Rename(context.Context, string, string) error
+}
+type Deleter interface {
+	Delete(context.Context, string, File) error
+}
+
+// ResumableDownloader is optional. DownloadResume may find local already
+// holding a prefix of remote and must append only the missing range. The
+// caller still verifies the completed file against the source digest before
+// publishing it. Download remains the exclusive-destination entry point.
+type ResumableDownloader interface {
+	CanResumeDownload() bool
+	DownloadResume(ctx context.Context, remote, local string) error
+}
+
+// SortByName orders directory entries by name ascending. Providers may return
+// API-native order, so download plans and browser listings normalize it here.
+func SortByName(files []File) {
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 }
 
 type File struct {

@@ -12,20 +12,85 @@ import (
 var errReadInterrupted = errors.New("文件读取中断")
 
 type tracking struct {
-	size   int64
-	report func(int64)
+	size     int64
+	report   func(int64)
+	baseline func(int64)
 }
 type progressKey struct{}
 
-// WithProgress scopes the expected length and byte counter to one file and phase.
-func WithProgress(ctx context.Context, size int64, report func(int64)) context.Context {
-	return context.WithValue(ctx, progressKey{}, tracking{size, report})
+type phaseKey struct{}
+type phaseSetter func(string)
+type logKey struct{}
+type logFunc func(string, ...any)
+
+// WithLog installs a task- and file-scoped diagnostic logger for download
+// helpers. The callback receives a printf-style message.
+func WithLog(ctx context.Context, log func(string, ...any)) context.Context {
+	if log == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, logKey{}, logFunc(log))
 }
 
-// Report receives absolute payload byte counts, never protocol or digest reads.
+// Logf writes a diagnostic through the logger installed by WithLog.
+func Logf(ctx context.Context, format string, args ...any) {
+	if log, ok := ctx.Value(logKey{}).(logFunc); ok {
+		log(format, args...)
+	}
+}
+
+// WithProgress scopes the expected length and byte counter to one file and phase.
+func WithProgress(ctx context.Context, size int64, report func(int64)) context.Context {
+	return context.WithValue(ctx, progressKey{}, tracking{size: size, report: report})
+}
+
+// WithProgressBaseline installs the callback for a prefix that already existed
+// on disk before any payload was fetched. Progress meters can then count it
+// without treating it as newly arrived bytes.
+func WithProgressBaseline(ctx context.Context, baseline func(int64)) context.Context {
+	p, ok := ctx.Value(progressKey{}).(tracking)
+	if !ok || baseline == nil {
+		return ctx
+	}
+	p.baseline = baseline
+	return context.WithValue(ctx, progressKey{}, p)
+}
+
+// WithPhase lets the current operation announce a finer-grained phase without
+// losing the byte counter installed by WithProgress.
+func WithPhase(ctx context.Context, set func(string)) context.Context {
+	return context.WithValue(ctx, phaseKey{}, phaseSetter(set))
+}
+
+// SetPhase asks the active operation to switch progress phases. It is a no-op
+// without an installed phase setter or for an empty phase.
+func SetPhase(ctx context.Context, phase string) {
+	if set, ok := ctx.Value(phaseKey{}).(phaseSetter); ok && set != nil && phase != "" {
+		set(phase)
+	}
+}
+
+// Report receives absolute byte counts for the active operation. The current
+// phase says whether the count covers payload bytes, digest input, or another
+// measured step.
 func Report(ctx context.Context, n int64) {
 	if p, ok := ctx.Value(progressKey{}).(tracking); ok && p.report != nil {
 		p.report(n)
+	}
+}
+
+// ReportBaseline reports bytes that were already present before payload
+// transfer began. It is valid only once and only before the first payload
+// report. Without a baseline callback it keeps the plain Report semantics.
+func ReportBaseline(ctx context.Context, n int64) {
+	if p, ok := ctx.Value(progressKey{}).(tracking); ok {
+		if p.baseline != nil {
+			p.baseline(n)
+			return
+		}
+		if p.report != nil {
+			p.report(n)
+		}
 	}
 }
 

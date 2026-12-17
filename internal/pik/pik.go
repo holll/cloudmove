@@ -164,26 +164,33 @@ func (a *account) List(ctx context.Context, p string) ([]drive.File, error) {
 	}
 	files := []drive.File{}
 	seen := map[string]bool{}
-	for {
-		page, more, err := a.client.List(ctx, dir.ID, len(files), 500)
+	var invalid error
+	err = a.client.ForEachChild(ctx, dir.ID, func(row pikpak.File) error {
+		if err := ctx.Err(); err != nil {
+			invalid = err
+			return err
+		}
+		if row.Parent != dir.ID || seen[row.Name] || row.Name == "" || strings.ContainsAny(row.Name, "/\\\x00") || row.Name == "." || row.Name == ".." {
+			invalid = errors.New("PikPak 目录含同名项或异常条目")
+			return invalid
+		}
+		seen[row.Name] = true
+		f, err := convert(row)
 		if err != nil {
-			return nil, safe(ctx, err, "读取目录")
+			invalid = err
+			return err
 		}
-		for _, row := range page {
-			if row.Parent != dir.ID || seen[row.Name] || row.Name == "" || strings.ContainsAny(row.Name, "/\\\x00") || row.Name == "." || row.Name == ".." {
-				return nil, errors.New("PikPak 目录含同名项或异常条目")
-			}
-			seen[row.Name] = true
-			f, err := convert(row)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, f)
-		}
-		if !more {
-			return files, nil
-		}
+		files = append(files, f)
+		return nil
+	})
+	if invalid != nil {
+		return nil, invalid
 	}
+	if err != nil {
+		return nil, safe(ctx, err, "读取目录")
+	}
+	drive.SortByName(files)
+	return files, nil
 }
 func (a *account) Mkdir(ctx context.Context, p string) error {
 	if !valid(p) {
@@ -199,6 +206,23 @@ func (a *account) Download(ctx context.Context, remote, local string) error {
 	if _, err := os.Lstat(local); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("下载目标已存在或不可访问")
 	}
+	return a.download(ctx, remote, local, false)
+}
+
+func (*account) CanResumeDownload() bool { return true }
+
+func (a *account) DownloadResume(ctx context.Context, remote, local string) error {
+	if st, err := os.Lstat(local); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("下载目标不是普通文件")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("下载目标不可访问")
+	}
+	return a.download(ctx, remote, local, true)
+}
+
+func (a *account) download(ctx context.Context, remote, local string, resume bool) error {
 	f, err := a.Stat(ctx, remote)
 	if err != nil {
 		return err
@@ -207,15 +231,32 @@ func (a *account) Download(ctx context.Context, remote, local string) error {
 		return errors.New("请选择单个文件")
 	}
 	// Bind the download to the resolved object rather than resolving a mutable path twice.
-	req, client, err := a.client.DownloadRequest(ctx, "id:"+f.ID)
-	if err != nil {
-		return safe(ctx, err, "下载")
-	}
-	if err = drive.Fetch(ctx, req, client, local); err != nil {
+	// PikPak's CDN supports Range; read it through parallel windows like Piko.
+	// Each failed round asks for fresh signed URLs and rotates to the next link
+	// candidate (unrestricted original/octet-stream links first).
+	round := 0
+	if err = drive.FetchConcurrent(ctx, func(c context.Context) (*http.Request, *http.Client, error) {
+		targets, requestErr := a.client.DownloadTargets(c, "id:"+f.ID)
+		if requestErr != nil {
+			return nil, nil, safe(c, requestErr, "下载")
+		}
+		target := targets[round%len(targets)]
+		round++
+		label := target.Label
+		if target.Limited {
+			label += "（受限）"
+		}
+		drive.Logf(c, "PikPak 下载线路：%s（%s）", label, target.Host)
+		return target.Request, target.Client, nil
+	}, local, f.Size); err != nil {
+		if !resume {
+			_ = os.Remove(local)
+		}
 		return err
 	}
 	st, err := os.Lstat(local)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != f.Size {
+		_ = os.Remove(local)
 		return errors.New("PikPak 下载文件与源信息不符")
 	}
 	return nil
@@ -240,6 +281,50 @@ func (a *account) Upload(ctx context.Context, local, dir string) error {
 		return errors.New("无法确认 PikPak 上传结果")
 	}
 	return nil
+}
+
+func validEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00\r\n")
+}
+
+func (a *account) Rename(ctx context.Context, p, name string) error {
+	if !valid(p) || p == "/" {
+		return errors.New("PikPak 路径无效")
+	}
+	if !validEntryName(name) {
+		return errors.New("请填写新的名称，而不是路径")
+	}
+	if path.Base(p) == name {
+		return ctx.Err()
+	}
+	return safe(ctx, a.client.Change(ctx, "rename", p, name), "重命名")
+}
+
+func (a *account) Delete(ctx context.Context, p string, expected drive.File) error {
+	if !valid(p) || p == "/" {
+		return errors.New("PikPak 路径无效")
+	}
+	if expected.Dir {
+		return errors.New("仅支持删除单个文件，不删除文件夹")
+	}
+	current, err := a.Stat(ctx, p)
+	if err != nil {
+		return err
+	}
+	if current.Dir {
+		return errors.New("仅支持删除单个文件，不删除文件夹")
+	}
+	if !drive.SameSource(p, expected, current, "gcid") {
+		return drive.ErrSourceChanged
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	// Never let the SDK replay a destructive request.
+	old := a.client.NoRetry
+	a.client.NoRetry = true
+	defer func() { a.client.NoRetry = old }()
+	return safe(ctx, a.client.Trash(ctx, pikpak.File{ID: current.ID}), "删除文件")
 }
 
 func (*account) CanRemoveSource() bool { return true }

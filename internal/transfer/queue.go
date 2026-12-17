@@ -2,7 +2,6 @@ package transfer
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -69,6 +68,12 @@ func (e *Engine) Enqueue(src, srcPath, dst, dstDir string, remove bool) (int64, 
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	mode := "复制"
+	if remove {
+		mode = "复制并清理源"
+	}
+	log.Printf("任务 #%d 已加入队列（%s）：%s %q → %s %q", id, mode, src, srcPath, dst, dstDir)
+	e.changes.notify()
 	e.signal()
 	return id, nil
 }
@@ -100,6 +105,8 @@ func (e *Engine) Unblock() error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	log.Print("队列已恢复：认证暂停已解除")
+	e.changes.notify()
 	e.signal()
 	return nil
 }
@@ -149,6 +156,15 @@ func (e *Engine) Control(id int64, action string) error {
 	if _, err := e.db.Exec(`UPDATE tasks SET status=?,retry_at=0,error='',attempts=CASE WHEN ?='queued' THEN 0 ELSE attempts END WHERE id=?`, next, next, id); err != nil {
 		return err
 	}
+	switch action {
+	case "pause":
+		log.Printf("任务 #%d 请求暂停：%s → %s", id, status, next)
+	case "resume":
+		log.Printf("任务 #%d 请求继续：%s → %s", id, status, next)
+	case "cancel":
+		log.Printf("任务 #%d 请求取消：%s → %s", id, status, next)
+	}
+	e.changes.notify()
 	if active {
 		e.active()
 	}
@@ -177,7 +193,12 @@ func (e *Engine) deleteRecord(id int64) error {
 	if _, err = tx.Exec(`DELETE FROM tasks WHERE id=?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	log.Printf("任务 #%d 已删除记录和缓存", id)
+	e.changes.notify()
+	return nil
 }
 
 // signal is called with mu held. There is one worker and at most one timer;
@@ -198,7 +219,7 @@ func (e *Engine) loop() {
 	defer func() {
 		e.worker = false
 		if e.fault != nil {
-			log.Print("任务状态写入或读取失败，已停止调度，请检查数据目录")
+			log.Printf("任务状态写入或读取失败，已停止调度：%v", e.fault)
 		}
 		e.mu.Unlock()
 	}()
@@ -222,6 +243,11 @@ func (e *Engine) loop() {
 		if t.ID == 0 {
 			return
 		}
+		if t.Status == "scanning" {
+			log.Printf("任务 #%d 开始扫描来源：%s %q", t.ID, t.Src, t.SrcPath)
+		} else {
+			log.Printf("任务 #%d 开始执行：%s %q → %s %q", t.ID, t.Src, t.SrcPath, t.Dst, t.DstDir)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		e.active = cancel
 		e.mu.Unlock()
@@ -237,33 +263,66 @@ func (e *Engine) loop() {
 	}
 }
 func (e *Engine) next() (Task, time.Duration, error) {
-	var t Task
-	var need int64
-	var dest bool
-	err := e.db.QueryRow(`SELECT id,src,src_path,dst,dst_dir,status,delete_source,retry_at,disk_need,disk_dest FROM tasks
- WHERE status IN ('queued','disk','retry') AND (SELECT blocked FROM queue)=0 ORDER BY id LIMIT 1`).Scan(&t.ID, &t.Src, &t.SrcPath, &t.Dst, &t.DstDir, &t.Status, &t.DeleteSource, &t.RetryAt, &need, &dest)
-	if errors.Is(err, sql.ErrNoRows) {
+	type candidate struct {
+		t    Task
+		need int64
+		dest bool
+	}
+	rows, err := e.db.Query(`SELECT id,src,src_path,dst,dst_dir,status,delete_source,retry_at,disk_need,disk_dest FROM tasks
+ WHERE status IN ('queued','disk','retry') AND (SELECT blocked FROM queue)=0 ORDER BY id`)
+	if err != nil {
+		return Task{}, 0, err
+	}
+	var chosen *candidate
+	var wait time.Duration
+	waiting := false
+	for rows.Next() {
+		var c candidate
+		if err = rows.Scan(&c.t.ID, &c.t.Src, &c.t.SrcPath, &c.t.Dst, &c.t.DstDir, &c.t.Status, &c.t.DeleteSource, &c.t.RetryAt, &c.need, &c.dest); err != nil {
+			rows.Close()
+			return Task{}, 0, err
+		}
+		if c.t.Status == "retry" {
+			if delay := time.Unix(c.t.RetryAt, 0).Sub(e.now()); delay > 0 {
+				if !waiting || delay < wait {
+					wait, waiting = delay, true
+				}
+				// A retry waiting for backoff must not stall tasks behind it.
+				continue
+			}
+		}
+		if c.t.Status == "disk" {
+			dir := e.cache
+			if c.dest {
+				d, _ := e.lookup(c.t.Dst)
+				dir = localRoot(d)
+			}
+			if dir != "" && errors.Is(e.space.check(dir, c.need, true, c.dest), errSpace) {
+				rows.Close()
+				return c.t, e.space.poll, nil
+			}
+		}
+		chosen = &c
+		break
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return Task{}, 0, err
+	}
+	if err = rows.Close(); err != nil {
+		return Task{}, 0, err
+	}
+	if chosen == nil {
+		if waiting {
+			return Task{}, wait, nil
+		}
 		return Task{}, 0, nil
 	}
-	if err != nil {
-		return t, 0, err
-	}
-	if t.Status == "retry" {
-		if delay := time.Unix(t.RetryAt, 0).Sub(e.now()); delay > 0 {
-			return t, delay, nil
-		}
-	}
-	if t.Status == "disk" {
-		dir := e.cache
-		if dest {
-			d, _ := e.lookup(t.Dst)
-			dir = localRoot(d)
-		}
-		if dir != "" && errors.Is(e.space.check(dir, need, true, dest), errSpace) {
-			return t, e.space.poll, nil
-		}
-	}
+	t := chosen.t
 	err = e.db.QueryRow(`UPDATE tasks SET status=CASE planned WHEN 1 THEN 'running' ELSE 'scanning' END,error='',retry_at=0 WHERE id=? RETURNING status`, t.ID).Scan(&t.Status)
+	if err == nil {
+		e.changes.notify()
+	}
 	return t, 0, err
 }
 func (e *Engine) finish(t Task, runErr error) error {
@@ -272,9 +331,10 @@ func (e *Engine) finish(t Task, runErr error) error {
 		return err
 	}
 	defer tx.Rollback()
-	var prior string
-	var attempts int
-	if err = tx.QueryRow(`SELECT status,attempts FROM tasks WHERE id=?`, t.ID).Scan(&prior, &attempts); err != nil {
+	var prior, current string
+	var attempts, done, total int
+	var bytes int64
+	if err = tx.QueryRow(`SELECT status,attempts,current,done,total,bytes FROM tasks WHERE id=?`, t.ID).Scan(&prior, &attempts, &current, &done, &total, &bytes); err != nil {
 		return err
 	}
 	status, message := "done", ""
@@ -312,9 +372,37 @@ func (e *Engine) finish(t Task, runErr error) error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	e.changes.notify()
 	e.event(t.ID, status)
 	if auth && status != "auth" {
 		e.event(t.ID, "auth")
+	}
+	where := fmt.Sprintf("%s %q → %s %q", t.Src, t.SrcPath, t.Dst, t.DstDir)
+	file := ""
+	if current != "" {
+		file = fmt.Sprintf("，文件 %q", current)
+	}
+	switch status {
+	case "done":
+		log.Printf("任务 #%d 完成：%s（%d/%d 个文件，%d 字节）", t.ID, where, done, total, bytes)
+	case "queued":
+		log.Printf("任务 #%d 未完成，已重新排队：%s%s", t.ID, where, file)
+	case "paused":
+		log.Printf("任务 #%d 已暂停：%s%s", t.ID, where, file)
+	case "canceled":
+		log.Printf("任务 #%d 已取消：%s%s", t.ID, where, file)
+	case "retry":
+		wait := retryAt - e.now().Unix()
+		if wait < 0 {
+			wait = 0
+		}
+		log.Printf("任务 #%d 暂时失败（第 %d 次，%d 秒后重试）：%s%s：%v", t.ID, attempts, wait, where, file, runErr)
+	case "auth":
+		log.Printf("任务 #%d 认证失败，队列已暂停：%s%s：%v", t.ID, where, file, runErr)
+	case "disk":
+		log.Printf("任务 #%d 等待磁盘空间：%s%s：%v", t.ID, where, file, runErr)
+	default:
+		log.Printf("任务 #%d 失败：%s%s：%v", t.ID, where, file, runErr)
 	}
 	return nil
 }

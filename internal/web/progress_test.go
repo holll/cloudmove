@@ -116,7 +116,7 @@ func TestProgressBetweenAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	h = New("private", data, a, e)
+	h = New("private", data, a, e, true)
 	cookie = request(h, "login", `{"key":"private"}`, nil).Result().Cookies()[0]
 	for i := 1; i <= 2; i++ {
 		if w := request(h, "connect", fmt.Sprintf(`{"name":"d%d","kind":"baidu","cookie":"BDUSS=sensitive%d; STOKEN=test"}`, i, i), cookie); w.Code != 200 {

@@ -68,6 +68,7 @@ actual=$(sha256sum "$work/$archive")
 tar -xOzf "$work/$archive" -- cloudmove > "$work/cloudmove"
 [[ -s $work/cloudmove ]] || fail 'empty executable'
 cat > "$work/env" <<'ENV'
+CLOUDMOVE_HOST=127.0.0.1
 CLOUDMOVE_PORT=8787
 CLOUDMOVE_LOCAL=
 CLOUDMOVE_MIN_FREE_MIB=256
@@ -89,10 +90,10 @@ Type=exec
 User=cloudmove
 Group=cloudmove
 UMask=0077
-Environment=CLOUDMOVE_PORT=8787 CLOUDMOVE_LOCAL=
+Environment=CLOUDMOVE_HOST=127.0.0.1 CLOUDMOVE_PORT=8787 CLOUDMOVE_LOCAL=
 EnvironmentFile=/etc/cloudmove/cloudmove.env
 WorkingDirectory=/var/lib/cloudmove
-ExecStart=/usr/local/bin/cloudmove serve -data=/var/lib/cloudmove -port=${CLOUDMOVE_PORT} -local=${CLOUDMOVE_LOCAL}
+ExecStart=/usr/local/bin/cloudmove serve -data=/var/lib/cloudmove -host=${CLOUDMOVE_HOST} -port=${CLOUDMOVE_PORT} -local=${CLOUDMOVE_LOCAL}
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=45
